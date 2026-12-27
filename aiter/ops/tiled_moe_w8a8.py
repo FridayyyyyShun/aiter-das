@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
-"""Tiled INT8 MoE projections for head width 256 and expert width 2560. HIP implementation tuned and validated on gfx936."""
+"""Generalized tiled INT8 MoE projections ((DH, DE) in {(512, 2048), (256, 2560), (256, 1280)}, generic top_k). HIP implementation tuned and validated on gfx936."""
 
 from typing import List
 from torch import Tensor
@@ -111,6 +111,16 @@ def fused_gate_up_quant_down(
     per_channel: bool = True,
     static_sq: bool = False,
     skip_expert: int = -1,
+) -> None: ...
+
+
+@compile_ops(MD_NAME)
+def route_reduce(
+    routed: Tensor,
+    output: Tensor,
+    sequence: int,
+    heads: int,
+    top_k: int = 6,
 ) -> None: ...
 
 

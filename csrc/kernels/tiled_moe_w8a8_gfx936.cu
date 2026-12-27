@@ -3,7 +3,9 @@
 #include <torch/extension.h>
 #include <ATen/hip/HIPContext.h>
 #include <c10/hip/HIPException.h>
+#include <climits>
 #include <cstring>
+#include <vector>
 
 #include <ATen/hip/impl/HIPGuardImplMasqueradingAsCUDA.h>
 #include <c10/core/DeviceGuard.h>
@@ -22,6 +24,28 @@ static void check_device(const torch::Tensor& first, std::initializer_list<torch
     const char* arch = at::cuda::getDeviceProperties(first.get_device())->gcnArchName;
     TORCH_CHECK(std::strncmp(arch, "gfx936", 6) == 0 && (arch[6] == ':' || arch[6] == 0),
                 "this kernel is specialized for gfx936");
+}
+
+static void check_tile_range(
+    const torch::Tensor& Experts,
+    const torch::Tensor& Starts,
+    const torch::Tensor& Ends,
+    int64_t tile_base,
+    int64_t active
+) {
+    TORCH_CHECK(tile_base >= 0 && active >= 0 && tile_base <= INT_MAX && active <= INT_MAX / 64 &&
+                Experts.dim() == 1 && Experts.is_contiguous() && Starts.is_contiguous() && Ends.is_contiguous() &&
+                Experts.numel() >= tile_base + active && Starts.numel() >= tile_base + active &&
+                Ends.numel() >= tile_base + active, "invalid routing tile range");
+}
+
+static int64_t check_weight_experts(const torch::Tensor& W, int64_t d0, int64_t d1, const char* msg) {
+    if (W.dim() == 3) {
+        TORCH_CHECK(W.size(1) == d0 && W.size(2) == d1, msg);
+        return W.size(0);
+    }
+    TORCH_CHECK(W.numel() % (d0 * d1) == 0, msg);
+    return W.numel() / (d0 * d1);
 }
 
 
@@ -53,7 +77,7 @@ static __device__ __forceinline__ uint32_t pack4_i8(float v0, float v1, float v2
     return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
 }
 
-template <int NUM_WAVES, int PACK_K = 0>
+template <int D, int NUM_WAVES, int PACK_K = 0>
 __global__ void __launch_bounds__(NUM_WAVES * 64)
 quantize_dynamic_down_tiles_kernel(
     const uint16_t* __restrict__ X,
@@ -66,7 +90,13 @@ quantize_dynamic_down_tiles_kernel(
     int tile_base,
     int BM
 ) {
-    constexpr int D = 2560;
+    static_assert(D % 256 == 0, "D must be a multiple of 256");
+    constexpr int ELEMS = (D % 512 == 0) ? 8 : 4;
+    constexpr int STEP = 64 * ELEMS;
+    constexpr int C_ITERS = D / STEP;
+    static_assert(PACK_K == 0 || ((PACK_K % ELEMS == 0) && (D % PACK_K == 0)),
+                  "PACK_K must divide D and be a multiple of per-lane elements");
+
     const int tile = blockIdx.x;
     const int expert = Experts[tile_base + tile];
     if (expert < 0) return;
@@ -80,27 +110,30 @@ quantize_dynamic_down_tiles_kernel(
     if (wave_id >= n_rows) return;
 
     const float* __restrict__ inv_ptr = Inverse + (int64_t)expert * D;
-    float inv[5][8];
+    float inv[C_ITERS][ELEMS];
     #pragma unroll
-    for (int c = 0; c < 5; ++c) {
-        const float4* __restrict__ ip = reinterpret_cast<const float4*>(inv_ptr + c * 512 + lane * 8);
-        float4 a = ip[0], b = ip[1];
+    for (int c = 0; c < C_ITERS; ++c) {
+        const float4* __restrict__ ip = reinterpret_cast<const float4*>(inv_ptr + c * STEP + lane * ELEMS);
+        float4 a = ip[0];
         inv[c][0] = a.x; inv[c][1] = a.y; inv[c][2] = a.z; inv[c][3] = a.w;
-        inv[c][4] = b.x; inv[c][5] = b.y; inv[c][6] = b.z; inv[c][7] = b.w;
+        if constexpr (ELEMS == 8) {
+            float4 b = ip[1];
+            inv[c][4] = b.x; inv[c][5] = b.y; inv[c][6] = b.z; inv[c][7] = b.w;
+        }
     }
 
-    static_assert(PACK_K == 0 || ((PACK_K % 8 == 0) && (D % PACK_K == 0)), "PACK_K must divide D and be multiple of 8");
     const int64_t tile_q_base = (int64_t)tile * BM * D;
     for (int r = wave_id; r < n_rows; r += NUM_WAVES) {
         const int64_t row_off = ((int64_t)tile * BM + r) * D;
         const uint16_t* __restrict__ x_row = X + row_off;
         int8_t* __restrict__ q_row = Q + row_off;
 
-        float z[5][8];
+        float z[C_ITERS][ELEMS];
         float local_max;
         #pragma unroll
-        for (int c = 0; c < 5; ++c) {
-            int col = c * 512 + lane * 8;
+        for (int c = 0; c < C_ITERS; ++c) {
+            int col = c * STEP + lane * ELEMS;
+            if constexpr (ELEMS == 8) {
             v4u32 v = __builtin_nontemporal_load(reinterpret_cast<const v4u32*>(x_row + col));
             z[c][0] = bf16_low_to_f32(v[0]) * inv[c][0];
             z[c][1] = bf16_high_to_f32(v[0]) * inv[c][1];
@@ -116,6 +149,15 @@ quantize_dynamic_down_tiles_kernel(
             float m3 = fmaxf(fabsf(z[c][6]), fabsf(z[c][7]));
             float mc = fmaxf(fmaxf(m0, m1), fmaxf(m2, m3));
             local_max = (c == 0) ? mc : fmaxf(local_max, mc);
+            } else {
+                v2u32 v = __builtin_nontemporal_load(reinterpret_cast<const v2u32*>(x_row + col));
+                z[c][0] = bf16_low_to_f32(v[0]) * inv[c][0];
+                z[c][1] = bf16_high_to_f32(v[0]) * inv[c][1];
+                z[c][2] = bf16_low_to_f32(v[1]) * inv[c][2];
+                z[c][3] = bf16_high_to_f32(v[1]) * inv[c][3];
+                float mc = fmaxf(fmaxf(fabsf(z[c][0]), fabsf(z[c][1])), fmaxf(fabsf(z[c][2]), fabsf(z[c][3])));
+                local_max = (c == 0) ? mc : fmaxf(local_max, mc);
+            }
         }
 
         #pragma unroll
@@ -131,8 +173,9 @@ quantize_dynamic_down_tiles_kernel(
         }
 
         #pragma unroll
-        for (int c = 0; c < 5; ++c) {
-            int col = c * 512 + lane * 8;
+        for (int c = 0; c < C_ITERS; ++c) {
+            int col = c * STEP + lane * ELEMS;
+            if constexpr (ELEMS == 8) {
             v2u32 out_val = {
                 pack4_i8(z[c][0], z[c][1], z[c][2], z[c][3], factor),
                 pack4_i8(z[c][4], z[c][5], z[c][6], z[c][7], factor)
@@ -143,6 +186,16 @@ quantize_dynamic_down_tiles_kernel(
                 __builtin_nontemporal_store(out_val, reinterpret_cast<v2u32*>(Q + q_off));
             } else {
                 __builtin_nontemporal_store(out_val, reinterpret_cast<v2u32*>(q_row + col));
+            }
+            } else {
+                uint32_t out_val = pack4_i8(z[c][0], z[c][1], z[c][2], z[c][3], factor);
+                if constexpr (PACK_K > 0) {
+                    const int64_t q_off =
+                        tile_q_base + (int64_t)(col / PACK_K) * BM * PACK_K + (int64_t)r * PACK_K + (col % PACK_K);
+                    __builtin_nontemporal_store(out_val, reinterpret_cast<uint32_t*>(Q + q_off));
+                } else {
+                    __builtin_nontemporal_store(out_val, reinterpret_cast<uint32_t*>(q_row + col));
+                }
             }
         }
     }
@@ -238,7 +291,7 @@ static __device__ __forceinline__ int idx_sout256_u2(int r32, int slot16) {
     return (r32 << 4) | (slot16 ^ ((r32 & 7) << 1) ^ ((r32 >> 3) & 1));
 }
 
-template <bool PER_CHANNEL, bool STATIC_SQ>
+template <int DH, int DE, bool PER_CHANNEL, bool STATIC_SQ>
 __global__ void __launch_bounds__(256, 1)
 gate_up_kernel(
     const int8_t* __restrict__ QX,
@@ -255,10 +308,13 @@ gate_up_kernel(
     int active_tiles,
     int skip_expert
 ) {
-    constexpr int DH = 256, DE = 2560, BM = 64, BN = 256;
-    const int local_tile = blockIdx.y * 2 + (blockIdx.x & 1);
-    const int col_tile = blockIdx.x >> 1;
-    if (local_tile >= active_tiles || col_tile >= 10) return;
+    static_assert(DH % 64 == 0 && DE % 256 == 0, "gate_up_kernel requires DH % 64 == 0 and DE % 256 == 0");
+    constexpr int BM = 64, BN = 256, GROUP_M = 16;
+    constexpr int K_STEPS = DH / 64, N_TILES = DE / 256;
+    constexpr int QX_STRIDE_U4 = DH / 16, W_STRIDE_U4 = DE / 16, HID_STRIDE_U4 = DE / 8;
+    const int local_tile = blockIdx.y * GROUP_M + (blockIdx.x & (GROUP_M - 1));
+    const int col_tile = blockIdx.x >> 4;
+    if (local_tile >= active_tiles || col_tile >= N_TILES) return;
     const int expert = Experts[tile_base + local_tile];
     if (expert < 0 || expert == skip_expert) return;
     const int raw_rows = Ends[tile_base + local_tile] - Starts[tile_base + local_tile];
@@ -276,12 +332,11 @@ gate_up_kernel(
     } smem;
 
     const int qx_r = tid >> 2, qx_cu4 = tid & 3;
-    const v4u32* __restrict__ qx_u4 = reinterpret_cast<const v4u32*>(QX + (int64_t)local_tile * BM * DH) + qx_r * 16 + qx_cu4;
-    const int64_t w_exp_off = (int64_t)expert * DH * DE + col_tile * BN;
+    const v4u32* __restrict__ qx_u4 = reinterpret_cast<const v4u32*>(QX + (int64_t)local_tile * BM * DH) + (int64_t)qx_r * QX_STRIDE_U4 + qx_cu4;
+    const int64_t w_exp_off = (int64_t)expert * DH * DE + (int64_t)col_tile * BN;
     const int w_r0 = tid >> 4, w_cu4 = tid & 15;
     const v4u32* __restrict__ wg_u4 = reinterpret_cast<const v4u32*>(WG + w_exp_off) + w_cu4;
     const v4u32* __restrict__ wu_u4 = reinterpret_cast<const v4u32*>(WU + w_exp_off) + w_cu4;
-    constexpr int W_STRIDE_U4 = DE / 16;
 
     i32x4 gate_acc[4][4], up_acc[4][4];
     #pragma unroll
@@ -302,10 +357,9 @@ gate_up_kernel(
     v4u32 pq = qx_u4[0];
     v4u32 pg[4], pu[4];
     #pragma unroll
-    for (int p = 0; p < 4; ++p) pg[p] = wg_u4[(w_r0 + p * 16) * W_STRIDE_U4];
+    for (int p = 0; p < 4; ++p) pg[p] = wg_u4[(int64_t)(w_r0 + p * 16) * W_STRIDE_U4];
 
-    #pragma unroll
-    for (int k_step = 0; k_step < 4; ++k_step) {
+    for (int k_step = 0; k_step < K_STEPS; ++k_step) {
         smem.s_QX[idx_qx64_st(qx_r, qx_cu4 * 2 + 0)] = {pq[0], pq[1]};
         smem.s_QX[idx_qx64_st(qx_r, qx_cu4 * 2 + 1)] = {pq[2], pq[3]};
         #pragma unroll
@@ -313,7 +367,7 @@ gate_up_kernel(
         __syncthreads();
 
         #pragma unroll
-        for (int p = 0; p < 4; ++p) pu[p] = wu_u4[(k_step * 64 + w_r0 + p * 16) * W_STRIDE_U4];
+        for (int p = 0; p < 4; ++p) pu[p] = wu_u4[(int64_t)(k_step * 64 + w_r0 + p * 16) * W_STRIDE_U4];
 
         #if defined(__gfx936__)
         i32x4 ab0, cd0, ab1, cd1;
@@ -354,10 +408,10 @@ gate_up_kernel(
         for (int p = 0; p < 4; ++p) smem.s_W[(p >> 1) * 512 + idx_w256_u4((p & 1) * 16 + w_r0, w_cu4)] = pu[p];
         __syncthreads();
 
-        if (k_step + 1 < 4) {
+        if (k_step + 1 < K_STEPS) {
             pq = qx_u4[(k_step + 1) * 4];
             #pragma unroll
-            for (int p = 0; p < 4; ++p) pg[p] = wg_u4[((k_step + 1) * 64 + w_r0 + p * 16) * W_STRIDE_U4];
+            for (int p = 0; p < 4; ++p) pg[p] = wg_u4[(int64_t)((k_step + 1) * 64 + w_r0 + p * 16) * W_STRIDE_U4];
         }
         i32x4 u00 = __builtin_hcu_ds_read_m32x32_i8(LDS_PTR(&smem.s_W[0 * 512 + ds_off_0]));
         i32x4 u01 = __builtin_hcu_ds_read_m32x32_i8(LDS_PTR(&smem.s_W[0 * 512 + ds_off_1]));
@@ -400,8 +454,8 @@ gate_up_kernel(
 
     f32x2 gs_p[4][2], us_p[4][2];
     if constexpr (PER_CHANNEL) {
-        const float* wgs_e = WGS + (int64_t)expert * DE + col_tile * BN + wave_id * 64 + lane_kg;
-        const float* wus_e = WUS + (int64_t)expert * DE + col_tile * BN + wave_id * 64 + lane_kg;
+        const float* wgs_e = WGS + (int64_t)expert * DE + (int64_t)col_tile * BN + wave_id * 64 + lane_kg;
+        const float* wus_e = WUS + (int64_t)expert * DE + (int64_t)col_tile * BN + wave_id * 64 + lane_kg;
         #pragma unroll
         for (int ni = 0; ni < 4; ++ni) {
             gs_p[ni][0] = {wgs_e[ni * 16 + 0], wgs_e[ni * 16 + 4]};
@@ -426,7 +480,7 @@ gate_up_kernel(
     const f32x2 c17_2 = {c17, c17}, ml2e_2 = {-l2e, -l2e}, one_2 = {1.0f, 1.0f};
     v2u32* wave_sout = smem.s_out[wave_id];
     const v4u32* wave_sout_u4 = reinterpret_cast<const v4u32*>(wave_sout);
-    v4u32* hidden_u4 = reinterpret_cast<v4u32*>(Hidden + (int64_t)local_tile * BM * DE + col_tile * BN);
+    v4u32* hidden_u4 = reinterpret_cast<v4u32*>(Hidden + (int64_t)local_tile * BM * DE + (int64_t)col_tile * BN);
     const int sr = lane >> 2, ni_l = lane & 3;
 
     #pragma unroll
@@ -485,19 +539,21 @@ gate_up_kernel(
                 uint32_t k2 = flip ? q01[0] : q01[2], k3 = flip ? q01[1] : q01[3];
                 uint32_t k4 = flip ? q23[2] : q23[0], k5 = flip ? q23[3] : q23[1];
                 uint32_t k6 = flip ? q23[0] : q23[2], k7 = flip ? q23[1] : q23[3];
-                int base_u4 = r_tile * 320 + wave_id * 8 + ni_l * 2;
-                hidden_u4[base_u4 + 0] = {
+                int64_t base_u4 = (int64_t)r_tile * HID_STRIDE_U4 + wave_id * 8 + ni_l * 2;
+                v4u32 out_v0 = {
                     __builtin_amdgcn_perm(k2, k0, 0x05040100u),
                     __builtin_amdgcn_perm(k6, k4, 0x05040100u),
                     __builtin_amdgcn_perm(k2, k0, 0x07060302u),
                     __builtin_amdgcn_perm(k6, k4, 0x07060302u)
                 };
-                hidden_u4[base_u4 + 1] = {
+                v4u32 out_v1 = {
                     __builtin_amdgcn_perm(k3, k1, 0x05040100u),
                     __builtin_amdgcn_perm(k7, k5, 0x05040100u),
                     __builtin_amdgcn_perm(k3, k1, 0x07060302u),
                     __builtin_amdgcn_perm(k7, k5, 0x07060302u)
                 };
+                __builtin_nontemporal_store(out_v0, hidden_u4 + base_u4 + 0);
+                __builtin_nontemporal_store(out_v1, hidden_u4 + base_u4 + 1);
             }
         }
     }
@@ -516,7 +572,7 @@ __device__ __forceinline__ float read_prob_f32<float>(float v) {
     return v;
 }
 
-template <bool PER_CHANNEL, typename ProbT>
+template <int DH, int DE, bool PER_CHANNEL, typename ProbT, typename RouteT>
 __global__ void __launch_bounds__(256, 2)
 down_kernel(
     const int8_t* __restrict__ QH,
@@ -525,7 +581,7 @@ down_kernel(
     const float* __restrict__ WDS,
     uint16_t* __restrict__ Output,
     const ProbT* __restrict__ Prob,
-    const int32_t* __restrict__ Route,
+    const RouteT* __restrict__ Route,
     const int32_t* __restrict__ Experts,
     const int32_t* __restrict__ Starts,
     const int32_t* __restrict__ Ends,
@@ -533,13 +589,24 @@ down_kernel(
     int active_tiles,
     int skip_expert
 ) {
-    constexpr int DH = 256, DE = 2560, BM = 64, BN = 256;
-    const int local_tile = blockIdx.x;
-    if (local_tile >= active_tiles) return;
+    static_assert(DH % 256 == 0 && DE % 64 == 0, "down_kernel requires DH % 256 == 0 and DE % 64 == 0");
+    constexpr int BM = 64, BN = 256;
+    constexpr int K_STEPS = DE / 64, N_TILES = DH / 256;
+    constexpr int QX_STRIDE_U4 = DE / 16, W_STRIDE_U4 = DH / 16, OUT_STRIDE_U4 = DH / 8;
+    int local_tile, col_tile;
+    if constexpr (N_TILES == 2) {
+        constexpr int GROUP_M = 16;
+        local_tile = blockIdx.y * GROUP_M + (blockIdx.x & (GROUP_M - 1));
+        col_tile = blockIdx.x >> 4;
+    } else {
+        local_tile = blockIdx.x;
+        col_tile = blockIdx.y;
+    }
+    if (local_tile >= active_tiles || col_tile >= N_TILES) return;
     const int expert = Experts[tile_base + local_tile];
     if (expert < 0 || expert == skip_expert) return;
-    const int start = Starts[tile_base + local_tile];
-    const int raw_rows = Ends[tile_base + local_tile] - start;
+    const int64_t start = (int64_t)Starts[tile_base + local_tile];
+    const int raw_rows = (int)((int64_t)Ends[tile_base + local_tile] - start);
     const int valid_rows = raw_rows < BM ? raw_rows : BM;
     if (valid_rows <= 0) return;
 
@@ -554,10 +621,9 @@ down_kernel(
     } smem;
 
     const int qx_r = tid >> 2, qx_cu4 = tid & 3;
-    const v4u32* __restrict__ qx_u4 = reinterpret_cast<const v4u32*>(QH + (int64_t)local_tile * BM * DE) + qx_r * 160 + qx_cu4;
+    const v4u32* __restrict__ qx_u4 = reinterpret_cast<const v4u32*>(QH + (int64_t)local_tile * BM * DE) + (int64_t)qx_r * QX_STRIDE_U4 + qx_cu4;
     const int w_r0 = tid >> 4, w_cu4 = tid & 15;
-    const v4u32* __restrict__ wd_u4 = reinterpret_cast<const v4u32*>(WD + (int64_t)expert * DE * DH) + w_cu4;
-    constexpr int W_STRIDE_U4 = DH / 16;
+    const v4u32* __restrict__ wd_u4 = reinterpret_cast<const v4u32*>(WD + (int64_t)expert * DE * DH + (int64_t)col_tile * BN) + w_cu4;
 
     i32x4 acc[4][4];
     #pragma unroll
@@ -575,20 +641,20 @@ down_kernel(
     v4u32 pq = qx_u4[0];
     v4u32 pw[4];
     #pragma unroll
-    for (int p = 0; p < 4; ++p) pw[p] = wd_u4[(w_r0 + p * 16) * W_STRIDE_U4];
+    for (int p = 0; p < 4; ++p) pw[p] = wd_u4[(int64_t)(w_r0 + p * 16) * W_STRIDE_U4];
 
-    for (int k_step = 0; k_step < 40; ++k_step) {
+    for (int k_step = 0; k_step < K_STEPS; ++k_step) {
         smem.s_QX[idx_qx64_st(qx_r, qx_cu4 * 2 + 0)] = {pq[0], pq[1]};
         smem.s_QX[idx_qx64_st(qx_r, qx_cu4 * 2 + 1)] = {pq[2], pq[3]};
         #pragma unroll
         for (int p = 0; p < 4; ++p) smem.s_W[(p >> 1) * 512 + idx_w256_u4((p & 1) * 16 + w_r0, w_cu4)] = pw[p];
         __syncthreads();
 
-        if (k_step + 1 < 40) {
+        if (k_step + 1 < K_STEPS) {
             pq = qx_u4[(k_step + 1) * 4];
             int kb = (k_step + 1) * 64;
             #pragma unroll
-            for (int p = 0; p < 4; ++p) pw[p] = wd_u4[(kb + w_r0 + p * 16) * W_STRIDE_U4];
+            for (int p = 0; p < 4; ++p) pw[p] = wd_u4[(int64_t)(kb + w_r0 + p * 16) * W_STRIDE_U4];
         }
         #if defined(__gfx936__)
         {
@@ -642,7 +708,7 @@ down_kernel(
 
     f32x2 ws_p[4][2];
     if constexpr (PER_CHANNEL) {
-        const float* wds_e = WDS + (int64_t)expert * DH + wave_id * 64 + lane_kg;
+        const float* wds_e = WDS + (int64_t)expert * DH + (int64_t)col_tile * BN + wave_id * 64 + lane_kg;
         #pragma unroll
         for (int ni = 0; ni < 4; ++ni) {
             ws_p[ni][0] = {wds_e[ni * 16 + 0], wds_e[ni * 16 + 4]};
@@ -695,19 +761,21 @@ down_kernel(
                     uint32_t k2 = flip ? q01[0] : q01[2], k3 = flip ? q01[1] : q01[3];
                     uint32_t k4 = flip ? q23[2] : q23[0], k5 = flip ? q23[3] : q23[1];
                     uint32_t k6 = flip ? q23[0] : q23[2], k7 = flip ? q23[1] : q23[3];
-                    int64_t base_u4 = route * 32 + wave_id * 8 + ni_l * 2;
-                    out_u4[base_u4 + 0] = {
+                    int64_t base_u4 = route * OUT_STRIDE_U4 + (int64_t)col_tile * 32 + wave_id * 8 + ni_l * 2;
+                    v4u32 out_v0 = {
                         __builtin_amdgcn_perm(k2, k0, 0x05040100u),
                         __builtin_amdgcn_perm(k6, k4, 0x05040100u),
                         __builtin_amdgcn_perm(k2, k0, 0x07060302u),
                         __builtin_amdgcn_perm(k6, k4, 0x07060302u)
                     };
-                    out_u4[base_u4 + 1] = {
+                    v4u32 out_v1 = {
                         __builtin_amdgcn_perm(k3, k1, 0x05040100u),
                         __builtin_amdgcn_perm(k7, k5, 0x05040100u),
                         __builtin_amdgcn_perm(k3, k1, 0x07060302u),
                         __builtin_amdgcn_perm(k7, k5, 0x07060302u)
                     };
+                    __builtin_nontemporal_store(out_v0, out_u4 + base_u4 + 0);
+                    __builtin_nontemporal_store(out_v1, out_u4 + base_u4 + 1);
                 }
             }
         }
@@ -728,16 +796,16 @@ void quantize_dynamic_down_tiles(
     int64_t pack_k
 ) {
     check_device(X, {Q, Scale, Experts, Starts, Ends, Inverse});
-    TORCH_CHECK(tile_base >= 0 && active >= 0 && tile_base <= INT_MAX && active <= INT_MAX / 64 &&
-                Experts.dim() == 1 && Experts.is_contiguous() && Starts.is_contiguous() && Ends.is_contiguous() &&
-                Experts.numel() >= tile_base + active && Starts.numel() >= tile_base + active &&
-                Ends.numel() >= tile_base + active, "invalid routing tile range");
+    check_tile_range(Experts, Starts, Ends, tile_base, active);
     if (active == 0) return;
     TORCH_CHECK(X.is_cuda() && X.scalar_type() == at::kBFloat16 && X.is_contiguous(), "X must be contiguous GPU BF16");
     TORCH_CHECK(Q.is_cuda() && Q.scalar_type() == at::kChar && Q.is_contiguous(), "Q must be contiguous GPU INT8");
     TORCH_CHECK(Scale.is_cuda() && Scale.scalar_type() == at::kFloat && Scale.is_contiguous(), "Scale must be contiguous GPU FP32");
     TORCH_CHECK(Inverse.is_cuda() && Inverse.scalar_type() == at::kFloat && Inverse.is_contiguous(), "Inverse must be contiguous GPU FP32");
-    TORCH_CHECK(X.size(1) == 2560 && Q.size(1) == 2560 && Inverse.size(1) == 2560, "D must be 2560");
+    TORCH_CHECK(X.dim() == 2 && Q.dim() == 2 && Inverse.dim() == 2, "QuantDown expects 2D X, Q, Inverse");
+    const int64_t de = X.size(1);
+    TORCH_CHECK(Q.size(1) == de && Inverse.size(1) == de, "QuantDown DE mismatch across X, Q, Inverse");
+    TORCH_CHECK(de == 1280 || de == 2048 || de == 2560, "QuantDown supports DE in {1280, 2048, 2560}, got ", de);
     TORCH_CHECK(BM > 0 && (BM % 16 == 0), "BM must be positive multiple of 16");
     TORCH_CHECK(BM <= INT_MAX / active && X.size(0) >= active * BM && Q.size(0) >= active * BM &&
                 Scale.numel() >= active * BM, "down tile buffers too small");
@@ -746,43 +814,39 @@ void quantize_dynamic_down_tiles(
     c10::OptionalDeviceGuard guard(X.device());
     hipStream_t stream = c10::hip::getCurrentHIPStream().stream();
 
-    if (pack_k == 64) {
-        quantize_dynamic_down_tiles_kernel<8, 64><<<dim3((unsigned)active), dim3(512), 0, stream>>>(
-            reinterpret_cast<const uint16_t*>(X.data_ptr()),
-            Q.data_ptr<int8_t>(),
-            Scale.data_ptr<float>(),
-            Experts.data_ptr<int32_t>(),
-            Starts.data_ptr<int32_t>(),
-            Ends.data_ptr<int32_t>(),
-            Inverse.data_ptr<float>(),
-            (int)tile_base,
-            (int)BM
-        );
-    } else if (pack_k == 128) {
-        quantize_dynamic_down_tiles_kernel<8, 128><<<dim3((unsigned)active), dim3(512), 0, stream>>>(
-            reinterpret_cast<const uint16_t*>(X.data_ptr()),
-            Q.data_ptr<int8_t>(),
-            Scale.data_ptr<float>(),
-            Experts.data_ptr<int32_t>(),
-            Starts.data_ptr<int32_t>(),
-            Ends.data_ptr<int32_t>(),
-            Inverse.data_ptr<float>(),
-            (int)tile_base,
-            (int)BM
-        );
+    auto launch_pk = [&]<int PK>() {
+        auto run = [&]<int D>() {
+            quantize_dynamic_down_tiles_kernel<D, 8, PK><<<dim3((unsigned)active), dim3(512), 0, stream>>>(
+                reinterpret_cast<const uint16_t*>(X.data_ptr()), Q.data_ptr<int8_t>(), Scale.data_ptr<float>(),
+                Experts.data_ptr<int32_t>(), Starts.data_ptr<int32_t>(), Ends.data_ptr<int32_t>(),
+                Inverse.data_ptr<float>(), (int)tile_base, (int)BM);
+        };
+        if (de == 2048) run.template operator()<2048>();
+        else if (de == 2560) run.template operator()<2560>();
+        else run.template operator()<1280>();
+    };
+    if (pack_k == 64) launch_pk.template operator()<64>();
+    else if (pack_k == 128) launch_pk.template operator()<128>();
+    else launch_pk.template operator()<0>();
+    C10_HIP_CHECK(hipGetLastError());
+}
+
+template <int DH, int DE, typename Fn>
+static void dispatch_pc_sq(bool per_channel, bool static_sq, Fn&& fn) {
+    if (per_channel) {
+        if (static_sq) fn.template operator()<DH, DE, true, true>();
+        else fn.template operator()<DH, DE, true, false>();
     } else {
-        quantize_dynamic_down_tiles_kernel<8, 0><<<dim3((unsigned)active), dim3(512), 0, stream>>>(
-            reinterpret_cast<const uint16_t*>(X.data_ptr()),
-            Q.data_ptr<int8_t>(),
-            Scale.data_ptr<float>(),
-            Experts.data_ptr<int32_t>(),
-            Starts.data_ptr<int32_t>(),
-            Ends.data_ptr<int32_t>(),
-            Inverse.data_ptr<float>(),
-            (int)tile_base,
-            (int)BM
-        );
+        if (static_sq) fn.template operator()<DH, DE, false, true>();
+        else fn.template operator()<DH, DE, false, false>();
     }
+}
+
+template <typename Fn>
+static void dispatch_moe_shape(int64_t dh, int64_t de, Fn&& fn) {
+    if (dh == 512 && de == 2048) fn.template operator()<512, 2048>();
+    else if (dh == 256 && de == 2560) fn.template operator()<256, 2560>();
+    else fn.template operator()<256, 1280>();
 }
 
 void gate_up(
@@ -803,10 +867,7 @@ void gate_up(
     int64_t skip_expert
 ) {
     check_device(QX, {XS, WG, WGS, WU, WUS, Hidden, Experts, Starts, Ends});
-    TORCH_CHECK(tile_base >= 0 && active >= 0 && tile_base <= INT_MAX && active <= INT_MAX / 64 &&
-                Experts.dim() == 1 && Experts.is_contiguous() && Starts.is_contiguous() && Ends.is_contiguous() &&
-                Experts.numel() >= tile_base + active && Starts.numel() >= tile_base + active &&
-                Ends.numel() >= tile_base + active, "invalid routing tile range");
+    check_tile_range(Experts, Starts, Ends, tile_base, active);
     if (active == 0) return;
     TORCH_CHECK(QX.is_cuda() && QX.scalar_type() == at::kChar && QX.is_contiguous(), "QX must be contiguous GPU INT8");
     TORCH_CHECK(XS.is_cuda() && XS.scalar_type() == at::kFloat && XS.is_contiguous(), "XS must be contiguous GPU FP32");
@@ -815,17 +876,20 @@ void gate_up(
     TORCH_CHECK(WU.is_cuda() && WU.scalar_type() == at::kChar && WU.is_contiguous(), "WU must be contiguous GPU INT8");
     TORCH_CHECK(WUS.is_cuda() && WUS.scalar_type() == at::kFloat && WUS.is_contiguous(), "WUS must be contiguous GPU FP32");
     TORCH_CHECK(Hidden.is_cuda() && Hidden.scalar_type() == at::kBFloat16 && Hidden.is_contiguous(), "Hidden must be contiguous GPU BF16");
-    TORCH_CHECK(QX.size(1) == 256 && Hidden.size(1) == 2560, "GateUp requires DH=256, DE=2560");
+    TORCH_CHECK(QX.dim() == 2 && Hidden.dim() == 2, "GateUp expects 2D QX and Hidden");
+    const int64_t dh = QX.size(1);
+    const int64_t de = Hidden.size(1);
+    TORCH_CHECK((dh == 512 && de == 2048) || (dh == 256 && de == 2560) || (dh == 256 && de == 1280),
+                "gate_up unsupported (DH, DE)=(", dh, ", ", de, "); supported: (512,2048), (256,2560), (256,1280)");
     TORCH_CHECK(QX.size(0) >= active * 64 && Hidden.size(0) >= active * 64, "GateUp row buffer smaller than active*64");
-    TORCH_CHECK(static_sq || XS.size(0) >= active * 64, "XS dynamic scale buffer smaller than active*64");
 
-    TORCH_CHECK(WG.numel() % (256 * 2560) == 0 && WG.numel() == WU.numel(), "invalid gate/up weights");
-    const auto expert_count = WG.numel() / (256 * 2560);
-    TORCH_CHECK(WGS.numel() >= expert_count * (per_channel ? 2560 : 1) &&
-                WUS.numel() >= expert_count * (per_channel ? 2560 : 1), "invalid expert scales");
+    const int64_t expert_count = check_weight_experts(WG, dh, de, "invalid gate/up weights");
+    TORCH_CHECK(check_weight_experts(WU, dh, de, "invalid gate/up weights") == expert_count, "invalid gate/up weights");
+    TORCH_CHECK(static_sq ? (XS.numel() >= expert_count) : (XS.size(0) >= active * 64), "XS scale buffer too small");
+    TORCH_CHECK(WGS.numel() >= expert_count * (per_channel ? de : 1) &&
+                WUS.numel() >= expert_count * (per_channel ? de : 1), "invalid expert scales");
     c10::OptionalDeviceGuard guard(QX.device());
     hipStream_t stream = c10::hip::getCurrentHIPStream().stream();
-    dim3 grid(20u, (unsigned)((active + 1) / 2));
 
     const int8_t* qx_p = QX.data_ptr<int8_t>();
     const float* xs_p = XS.data_ptr<float>();
@@ -838,31 +902,15 @@ void gate_up(
     const int32_t* st_p = Starts.data_ptr<int32_t>();
     const int32_t* en_p = Ends.data_ptr<int32_t>();
 
-    if (per_channel) {
-        if (static_sq) {
-            gate_up_kernel<true, true><<<grid, dim3(256), 0, stream>>>(
+    dispatch_moe_shape(dh, de, [&]<int DH, int DE>() {
+        dim3 grid((unsigned)(16 * (DE / 256)), (unsigned)((active + 15) / 16));
+        dispatch_pc_sq<DH, DE>(per_channel, static_sq, [&]<int D0, int D1, bool PC, bool SQ>() {
+            gate_up_kernel<D0, D1, PC, SQ><<<grid, dim3(256), 0, stream>>>(
                 qx_p, xs_p, wg_p, wgs_p, wu_p, wus_p, hid_p, exp_p, st_p, en_p,
-                (int)tile_base, (int)active, (int)skip_expert
-            );
-        } else {
-            gate_up_kernel<true, false><<<grid, dim3(256), 0, stream>>>(
-                qx_p, xs_p, wg_p, wgs_p, wu_p, wus_p, hid_p, exp_p, st_p, en_p,
-                (int)tile_base, (int)active, (int)skip_expert
-            );
-        }
-    } else {
-        if (static_sq) {
-            gate_up_kernel<false, true><<<grid, dim3(256), 0, stream>>>(
-                qx_p, xs_p, wg_p, wgs_p, wu_p, wus_p, hid_p, exp_p, st_p, en_p,
-                (int)tile_base, (int)active, (int)skip_expert
-            );
-        } else {
-            gate_up_kernel<false, false><<<grid, dim3(256), 0, stream>>>(
-                qx_p, xs_p, wg_p, wgs_p, wu_p, wus_p, hid_p, exp_p, st_p, en_p,
-                (int)tile_base, (int)active, (int)skip_expert
-            );
-        }
-    }
+                (int)tile_base, (int)active, (int)skip_expert);
+        });
+    });
+    C10_HIP_CHECK(hipGetLastError());
 }
 
 void down_project_scatter(
@@ -882,10 +930,7 @@ void down_project_scatter(
     int64_t skip_expert
 ) {
     check_device(QH, {SH, WD, WDS, Output, Prob, Route, Experts, Starts, Ends});
-    TORCH_CHECK(tile_base >= 0 && active >= 0 && tile_base <= INT_MAX && active <= INT_MAX / 64 &&
-                Experts.dim() == 1 && Experts.is_contiguous() && Starts.is_contiguous() && Ends.is_contiguous() &&
-                Experts.numel() >= tile_base + active && Starts.numel() >= tile_base + active &&
-                Ends.numel() >= tile_base + active, "invalid routing tile range");
+    check_tile_range(Experts, Starts, Ends, tile_base, active);
     if (active == 0) return;
     TORCH_CHECK(QH.is_cuda() && QH.scalar_type() == at::kChar && QH.is_contiguous(), "QH must be contiguous GPU INT8");
     TORCH_CHECK(SH.is_cuda() && SH.scalar_type() == at::kFloat && SH.is_contiguous(), "SH must be contiguous GPU FP32");
@@ -893,61 +938,62 @@ void down_project_scatter(
     TORCH_CHECK(WDS.is_cuda() && WDS.scalar_type() == at::kFloat && WDS.is_contiguous(), "WDS must be contiguous GPU FP32");
     TORCH_CHECK(Output.is_cuda() && Output.scalar_type() == at::kBFloat16 && Output.is_contiguous(), "Output must be contiguous GPU BF16");
     TORCH_CHECK(Prob.is_cuda() && Prob.is_contiguous() && (Prob.scalar_type() == at::kBFloat16 || Prob.scalar_type() == at::kFloat), "Prob must be contiguous GPU BF16 or FP32");
-    TORCH_CHECK(Route.is_cuda() && Route.scalar_type() == at::kInt && Route.is_contiguous(), "Route must be contiguous GPU INT32");
-    TORCH_CHECK(QH.size(1) == 2560 && Output.size(1) == 256, "Down requires DE=2560, DH=256");
+    TORCH_CHECK(Route.is_cuda() && Route.is_contiguous() && (Route.scalar_type() == at::kInt || Route.scalar_type() == at::kLong), "Route must be contiguous GPU INT32 or INT64");
+    TORCH_CHECK(QH.dim() == 2 && Output.dim() == 2, "Down expects 2D QH and Output");
+    const int64_t de = QH.size(1);
+    const int64_t dh = Output.size(1);
+    TORCH_CHECK((dh == 512 && de == 2048) || (dh == 256 && de == 2560) || (dh == 256 && de == 1280),
+                "down_project_scatter unsupported (DH, DE)=(", dh, ", ", de, "); supported: (512,2048), (256,2560), (256,1280)");
     TORCH_CHECK(QH.size(0) >= active * 64 && SH.size(0) >= active * 64, "Down row buffer smaller than active*64");
 
-    TORCH_CHECK(WD.numel() % (256 * 2560) == 0 &&
-                WDS.numel() >= WD.numel() / (256 * 2560) * (per_channel ? 256 : 1) &&
+    const int64_t expert_count = check_weight_experts(WD, de, dh, "invalid down projection buffers");
+    TORCH_CHECK(WDS.numel() >= expert_count * (per_channel ? dh : 1) &&
                 Prob.numel() == Route.numel(), "invalid down projection buffers");
     c10::OptionalDeviceGuard guard(QH.device());
     hipStream_t stream = c10::hip::getCurrentHIPStream().stream();
-    dim3 grid((unsigned)active);
 
     const int8_t* qh_p = QH.data_ptr<int8_t>();
     const float* sh_p = SH.data_ptr<float>();
     const int8_t* wd_p = WD.data_ptr<int8_t>();
     const float* wds_p = WDS.data_ptr<float>();
     uint16_t* out_p = reinterpret_cast<uint16_t*>(Output.data_ptr());
-    const int32_t* rt_p = Route.data_ptr<int32_t>();
     const int32_t* exp_p = Experts.data_ptr<int32_t>();
     const int32_t* st_p = Starts.data_ptr<int32_t>();
     const int32_t* en_p = Ends.data_ptr<int32_t>();
 
-    if (Prob.scalar_type() == at::kBFloat16) {
-        const uint16_t* pr_p = reinterpret_cast<const uint16_t*>(Prob.data_ptr());
-        if (per_channel) {
-            down_kernel<true, uint16_t><<<grid, dim3(256), 0, stream>>>(
-                qh_p, sh_p, wd_p, wds_p, out_p, pr_p, rt_p, exp_p, st_p, en_p,
-                (int)tile_base, (int)active, (int)skip_expert
-            );
-        } else {
-            down_kernel<false, uint16_t><<<grid, dim3(256), 0, stream>>>(
-                qh_p, sh_p, wd_p, wds_p, out_p, pr_p, rt_p, exp_p, st_p, en_p,
-                (int)tile_base, (int)active, (int)skip_expert
-            );
-        }
-    } else {
-        const float* pr_p = Prob.data_ptr<float>();
-        if (per_channel) {
-            down_kernel<true, float><<<grid, dim3(256), 0, stream>>>(
-                qh_p, sh_p, wd_p, wds_p, out_p, pr_p, rt_p, exp_p, st_p, en_p,
-                (int)tile_base, (int)active, (int)skip_expert
-            );
-        } else {
-            down_kernel<false, float><<<grid, dim3(256), 0, stream>>>(
-                qh_p, sh_p, wd_p, wds_p, out_p, pr_p, rt_p, exp_p, st_p, en_p,
-                (int)tile_base, (int)active, (int)skip_expert
-            );
-        }
-    }
+    const bool prob_bf16 = (Prob.scalar_type() == at::kBFloat16);
+    const bool route_i32 = (Route.scalar_type() == at::kInt);
+    dispatch_moe_shape(dh, de, [&]<int DH, int DE>() {
+        dim3 grid = (DH == 512)
+            ? dim3((unsigned)(16 * 2), (unsigned)((active + 15) / 16))
+            : dim3((unsigned)active, (unsigned)(DH / 256));
+        auto run = [&]<typename ProbT, typename RouteT>(const ProbT* pr_p, const RouteT* rt_p) {
+            if (per_channel) {
+                down_kernel<DH, DE, true, ProbT, RouteT><<<grid, dim3(256), 0, stream>>>(
+                    qh_p, sh_p, wd_p, wds_p, out_p, pr_p, rt_p, exp_p, st_p, en_p,
+                    (int)tile_base, (int)active, (int)skip_expert);
+            } else {
+                down_kernel<DH, DE, false, ProbT, RouteT><<<grid, dim3(256), 0, stream>>>(
+                    qh_p, sh_p, wd_p, wds_p, out_p, pr_p, rt_p, exp_p, st_p, en_p,
+                    (int)tile_base, (int)active, (int)skip_expert);
+            }
+        };
+        if (prob_bf16 && route_i32) run(reinterpret_cast<const uint16_t*>(Prob.data_ptr()), Route.data_ptr<int32_t>());
+        else if (prob_bf16) run(reinterpret_cast<const uint16_t*>(Prob.data_ptr()), Route.data_ptr<int64_t>());
+        else if (route_i32) run(Prob.data_ptr<float>(), Route.data_ptr<int32_t>());
+        else run(Prob.data_ptr<float>(), Route.data_ptr<int64_t>());
+    });
+    C10_HIP_CHECK(hipGetLastError());
 }
 
 
 // ==================== M3 Kernels: RouteTiles, QuantIn, Fused GateUp+QuantDown ====================
 
+template <int DH>
 static __device__ __forceinline__ int idx_qx_u2(int r, int c8) {
-    return (r << 5) | (c8 ^ ((r & 7) << 1) ^ ((r >> 3) & 1));
+    static_assert(DH == 256 || DH == 512, "idx_qx_u2 supports DH in {256, 512}");
+    constexpr int SHIFT = (DH == 512) ? 6 : 5;
+    return (r << SHIFT) | (c8 ^ ((r & 7) << 1) ^ ((r >> 3) & 1));
 }
 
 static __device__ __forceinline__ int idx_qout(int r, int col_u32) {
@@ -1014,7 +1060,7 @@ route_tile_meta_kernel(
     tile_ends[tile] = e_end;
 }
 
-template <int NUM_WAVES, typename GatherT>
+template <int DH, int NUM_WAVES, typename GatherT>
 __global__ void __launch_bounds__(NUM_WAVES * 64)
 quantize_in_tiles_kernel(
     const uint16_t* __restrict__ X,
@@ -1030,29 +1076,31 @@ quantize_in_tiles_kernel(
     int eph,
     int bm
 ) {
-    constexpr int D = 256;
+    static_assert(DH == 256 || DH == 512, "quantize_in_tiles_kernel supports DH in {256, 512}");
     const int tile = blockIdx.x;
     const int expert = Experts[tile_base + tile];
     if (expert < 0) return;
-    const int start = Starts[tile_base + tile];
-    const int valid_total = Ends[tile_base + tile] - start;
+    const int64_t start = (int64_t)Starts[tile_base + tile];
+    const int valid_total = (int)((int64_t)Ends[tile_base + tile] - start);
     const int n_rows = valid_total < bm ? valid_total : bm;
     if (n_rows <= 0) return;
 
     const int tid = threadIdx.x;
-    const int hw_id = tid >> 5;
-    const int hlane = tid & 31;
+    constexpr int LANES = DH / 8;
+    constexpr int ROWS_STEP = (NUM_WAVES * 64) / LANES;
+    const int hw_id = tid / LANES;
+    const int hlane = tid & (LANES - 1);
     if (hw_id >= n_rows) return;
 
     const int col = hlane * 8;
-    const float4* __restrict__ inv_p = reinterpret_cast<const float4*>(Inverse + (int64_t)expert * D + col);
+    const float4* __restrict__ inv_p = reinterpret_cast<const float4*>(Inverse + (int64_t)expert * DH + col);
     float4 iv0 = inv_p[0], iv1 = inv_p[1];
     float inv[8] = {iv0.x, iv0.y, iv0.z, iv0.w, iv1.x, iv1.y, iv1.z, iv1.w};
     const int head_off = expert / eph;
 
-    for (int r = hw_id; r < n_rows; r += (NUM_WAVES * 2)) {
+    for (int r = hw_id; r < n_rows; r += ROWS_STEP) {
         int64_t token = (int64_t)Gather[start + r];
-        v4u32 v = *reinterpret_cast<const v4u32*>(X + (token * heads + head_off) * D + col);
+        v4u32 v = *reinterpret_cast<const v4u32*>(X + (token * (int64_t)heads + (int64_t)head_off) * DH + col);
         float z0 = bf16_low_to_f32(v[0]) * inv[0], z1 = bf16_high_to_f32(v[0]) * inv[1];
         float z2 = bf16_low_to_f32(v[1]) * inv[2], z3 = bf16_high_to_f32(v[1]) * inv[3];
         float z4 = bf16_low_to_f32(v[2]) * inv[4], z5 = bf16_high_to_f32(v[2]) * inv[5];
@@ -1062,15 +1110,15 @@ quantize_in_tiles_kernel(
             fmaxf(fmaxf(fabsf(z4), fabsf(z5)), fmaxf(fabsf(z6), fabsf(z7)))
         );
         #pragma unroll
-        for (int off = 16; off >= 1; off >>= 1) {
-            lm = fmaxf(lm, __shfl_xor(lm, off, 32));
+        for (int off = LANES / 2; off >= 1; off >>= 1) {
+            lm = fmaxf(lm, __shfl_xor(lm, off, LANES));
         }
         double denom = (lm > 0.0f) ? (double)lm : 1.0;
         float factor = (lm > 0.0f) ? (float)(127.0 / denom) : 0.0f;
         if (hlane == 0) Scale[(int64_t)tile * bm + r] = (float)((double)lm / 127.0);
         uint32_t q0 = pack4_i8(z0, z1, z2, z3, factor);
         uint32_t q1 = pack4_i8(z4, z5, z6, z7, factor);
-        *reinterpret_cast<uint64_t*>(Q + ((int64_t)tile * bm + r) * D + col) =
+        *reinterpret_cast<uint64_t*>(Q + ((int64_t)tile * bm + r) * DH + col) =
             (uint64_t)q0 | (((uint64_t)q1) << 32);
     }
 }
@@ -1115,8 +1163,8 @@ static __device__ __forceinline__ void fused_swi_bf16(
     pk_out = {pack_bf16_pair_perm(out01[0], out01[1]), pack_bf16_pair_perm(out23[0], out23[1])};
 }
 
-// Single-CTA zero-spill zero-bank-conflict fused GateUp -> QuantDown kernel (BM_SUB=16, BK=32, 12 KiB LDS).
-template <bool PER_CHANNEL, bool STATIC_SQ>
+// Single-CTA zero-spill zero-bank-conflict fused GateUp -> QuantDown kernel (BM_SUB=16, BK=32).
+template <int DH, int DE, bool PER_CHANNEL, bool STATIC_SQ>
 __global__ void __launch_bounds__(256, 1)
 fused_gu_qd_kernel(
     const int8_t* __restrict__ QX,
@@ -1135,7 +1183,11 @@ fused_gu_qd_kernel(
     int active_tiles,
     int skip_expert
 ) {
-    constexpr int BM_SUB = 16, DH = 256, DE = 2560, BM = 64, BN = 256, SUBS = 4;
+    static_assert((DH == 256 || DH == 512) && (DE == 1280 || DE == 2048 || DE == 2560),
+                  "fused_gu_qd_kernel supports DH in {256, 512}, DE in {1280, 2048, 2560}");
+    constexpr int BM_SUB = 16, BM = 64, BN = 256, SUBS = 4;
+    constexpr int K_STEPS = DH / 32, N_TILES = DE / 256;
+    constexpr int QX_U2_PER_ROW = DH / 8, W_STRIDE_U4 = DE / 16;
     const int local_tile = blockIdx.x / SUBS, row_sub = blockIdx.x % SUBS;
     if (local_tile >= active_tiles) return;
     const int expert = Experts[tile_base + local_tile];
@@ -1150,21 +1202,26 @@ fused_gu_qd_kernel(
     const int tid = threadIdx.x, wave_id = tid >> 6, lane = tid & 63;
     const int wave_col = wave_id & 3, lane_m = lane & 15, lane_kg = lane >> 4;
     __shared__ struct {
-        v2u32 s_QX[16 * 32]; // 4 KiB
+        v2u32 s_QX[16 * QX_U2_PER_ROW]; // 4 KiB (DH=256) or 8 KiB (DH=512)
         union {
             v4u32 s_W[512]; // 8 KiB
             struct { uint32_t s_qout[16 * 64]; uint32_t s_c9_hi[1024]; }; // 4 KiB + 4 KiB
             v4u32 s_qout_u4[16 * 16];
             float s_rmax[4][16];
         };
-    } smem; // 12 KiB
+    } smem;
 
     {
         const int qr_base = tid >> 5, qc8 = tid & 31;
         const v2u32* qx_u2 = reinterpret_cast<const v2u32*>(QX + ((int64_t)local_tile * BM + row_base) * DH);
         #pragma unroll
         for (int p = 0; p < 2; ++p) {
-            smem.s_QX[idx_qx_u2(p * 8 + qr_base, qc8)] = qx_u2[(p * 8 + qr_base) * 32 + qc8];
+            #pragma unroll
+            for (int q = 0; q < (DH / 256); ++q) {
+                int r_idx = p * 8 + qr_base;
+                int c_idx = q * 32 + qc8;
+                smem.s_QX[idx_qx_u2<DH>(r_idx, c_idx)] = qx_u2[r_idx * QX_U2_PER_ROW + c_idx];
+            }
         }
     }
     float sx;
@@ -1194,22 +1251,22 @@ fused_gu_qd_kernel(
     __syncthreads();
 
     #pragma unroll 1
-    for (int col_tile = 0; col_tile < 10; ++col_tile) {
-        const v4u32* __restrict__ wg_u4 = reinterpret_cast<const v4u32*>(WG_exp + col_tile * BN) + w_cu4;
-        const v4u32* __restrict__ wu_u4 = reinterpret_cast<const v4u32*>(WU_exp + col_tile * BN) + w_cu4;
+    for (int col_tile = 0; col_tile < N_TILES; ++col_tile) {
+        const v4u32* __restrict__ wg_u4 = reinterpret_cast<const v4u32*>(WG_exp + (int64_t)col_tile * BN) + w_cu4;
+        const v4u32* __restrict__ wu_u4 = reinterpret_cast<const v4u32*>(WU_exp + (int64_t)col_tile * BN) + w_cu4;
         i32x4 gate_acc[4] = {{0,0,0,0},{0,0,0,0},{0,0,0,0},{0,0,0,0}};
         i32x4 up_acc[4]   = {{0,0,0,0},{0,0,0,0},{0,0,0,0},{0,0,0,0}};
-        v4u32 pg0 = wg_u4[w_r0 * (DE / 16)], pg1 = wg_u4[(w_r0 + 16) * (DE / 16)];
+        v4u32 pg0 = wg_u4[(int64_t)w_r0 * W_STRIDE_U4], pg1 = wg_u4[(int64_t)(w_r0 + 16) * W_STRIDE_U4];
         v4u32 pu0, pu1;
 
         #pragma unroll 1
-        for (int k_step = 0; k_step < 8; ++k_step) {
+        for (int k_step = 0; k_step < K_STEPS; ++k_step) {
             smem.s_W[idx_w256_u4(w_r0, w_cu4)] = pg0;
             smem.s_W[idx_w256_u4(w_r0 + 16, w_cu4)] = pg1;
             __syncthreads();
-            pu0 = wu_u4[(k_step * 32 + w_r0) * (DE / 16)];
-            pu1 = wu_u4[(k_step * 32 + w_r0 + 16) * (DE / 16)];
-            v2u32 r_a0 = smem.s_QX[idx_qx_u2(lane_m, k_step * 4 + lane_kg)];
+            pu0 = wu_u4[(int64_t)(k_step * 32 + w_r0) * W_STRIDE_U4];
+            pu1 = wu_u4[(int64_t)(k_step * 32 + w_r0 + 16) * W_STRIDE_U4];
+            v2u32 r_a0 = smem.s_QX[idx_qx_u2<DH>(lane_m, k_step * 4 + lane_kg)];
             i32x2 a0 = {(int32_t)r_a0[0], (int32_t)r_a0[1]};
             #if defined(__gfx936__)
             i32x4 b00 = __builtin_hcu_ds_read_m32x32_i8(LDS_PTR(&smem.s_W[ds_off_0]));
@@ -1222,9 +1279,9 @@ fused_gu_qd_kernel(
             smem.s_W[idx_w256_u4(w_r0, w_cu4)] = pu0;
             smem.s_W[idx_w256_u4(w_r0 + 16, w_cu4)] = pu1;
             __syncthreads();
-            if (k_step + 1 < 8) {
-                pg0 = wg_u4[((k_step + 1) * 32 + w_r0) * (DE / 16)];
-                pg1 = wg_u4[((k_step + 1) * 32 + w_r0 + 16) * (DE / 16)];
+            if (k_step + 1 < K_STEPS) {
+                pg0 = wg_u4[(int64_t)((k_step + 1) * 32 + w_r0) * W_STRIDE_U4];
+                pg1 = wg_u4[(int64_t)((k_step + 1) * 32 + w_r0 + 16) * W_STRIDE_U4];
             }
             i32x4 u00 = __builtin_hcu_ds_read_m32x32_i8(LDS_PTR(&smem.s_W[ds_off_0]));
             i32x4 u01 = __builtin_hcu_ds_read_m32x32_i8(LDS_PTR(&smem.s_W[ds_off_1]));
@@ -1258,11 +1315,11 @@ fused_gu_qd_kernel(
         else if (col_tile == 2) { h2_0=cur[0]; h2_1=cur[1]; h2_2=cur[2]; h2_3=cur[3]; }
         else if (col_tile == 3) { h3_0=cur[0]; h3_1=cur[1]; h3_2=cur[2]; h3_3=cur[3]; }
         else if (col_tile == 4) { h4_0=cur[0]; h4_1=cur[1]; h4_2=cur[2]; h4_3=cur[3]; }
-        else if (col_tile == 5) { h5_0=cur[0]; h5_1=cur[1]; h5_2=cur[2]; h5_3=cur[3]; }
-        else if (col_tile == 6) { h6_0=cur[0]; h6_1=cur[1]; h6_2=cur[2]; h6_3=cur[3]; }
-        else if (col_tile == 7) { h7_0=cur[0]; h7_1=cur[1]; h7_2=cur[2]; h7_3=cur[3]; }
-        else if (col_tile == 8) { h8_0=cur[0]; h8_1=cur[1]; h8_2=cur[2]; h8_3=cur[3]; }
-        else {
+        else if (N_TILES > 5 && col_tile == 5) { h5_0=cur[0]; h5_1=cur[1]; h5_2=cur[2]; h5_3=cur[3]; }
+        else if (N_TILES > 5 && col_tile == 6) { h6_0=cur[0]; h6_1=cur[1]; h6_2=cur[2]; h6_3=cur[3]; }
+        else if (N_TILES > 5 && col_tile == 7) { h7_0=cur[0]; h7_1=cur[1]; h7_2=cur[2]; h7_3=cur[3]; }
+        else if (N_TILES > 8 && col_tile == 8) { h8_0=cur[0]; h8_1=cur[1]; h8_2=cur[2]; h8_3=cur[3]; }
+        else if constexpr (N_TILES > 8) {
             v2u32* s_c9_hi = reinterpret_cast<v2u32*>(smem.s_c9_hi);
             smem.s_QX[0 * 256 + tid] = cur[0];
             smem.s_QX[1 * 256 + tid] = cur[1];
@@ -1292,18 +1349,18 @@ fused_gu_qd_kernel(
     int8_t* QH_row_base = QH + ((int64_t)local_tile * BM + row_base) * DE;
 
     #pragma unroll 1
-    for (int col_tile = 0; col_tile < 10; ++col_tile) {
+    for (int col_tile = 0; col_tile < N_TILES; ++col_tile) {
         v2u32 cur[4];
         if (col_tile == 0)      { cur[0]=h0_0; cur[1]=h0_1; cur[2]=h0_2; cur[3]=h0_3; }
         else if (col_tile == 1) { cur[0]=h1_0; cur[1]=h1_1; cur[2]=h1_2; cur[3]=h1_3; }
         else if (col_tile == 2) { cur[0]=h2_0; cur[1]=h2_1; cur[2]=h2_2; cur[3]=h2_3; }
         else if (col_tile == 3) { cur[0]=h3_0; cur[1]=h3_1; cur[2]=h3_2; cur[3]=h3_3; }
         else if (col_tile == 4) { cur[0]=h4_0; cur[1]=h4_1; cur[2]=h4_2; cur[3]=h4_3; }
-        else if (col_tile == 5) { cur[0]=h5_0; cur[1]=h5_1; cur[2]=h5_2; cur[3]=h5_3; }
-        else if (col_tile == 6) { cur[0]=h6_0; cur[1]=h6_1; cur[2]=h6_2; cur[3]=h6_3; }
-        else if (col_tile == 7) { cur[0]=h7_0; cur[1]=h7_1; cur[2]=h7_2; cur[3]=h7_3; }
-        else if (col_tile == 8) { cur[0]=h8_0; cur[1]=h8_1; cur[2]=h8_2; cur[3]=h8_3; }
-        else {
+        else if (N_TILES > 5 && col_tile == 5) { cur[0]=h5_0; cur[1]=h5_1; cur[2]=h5_2; cur[3]=h5_3; }
+        else if (N_TILES > 5 && col_tile == 6) { cur[0]=h6_0; cur[1]=h6_1; cur[2]=h6_2; cur[3]=h6_3; }
+        else if (N_TILES > 5 && col_tile == 7) { cur[0]=h7_0; cur[1]=h7_1; cur[2]=h7_2; cur[3]=h7_3; }
+        else if (N_TILES > 8 && col_tile == 8) { cur[0]=h8_0; cur[1]=h8_1; cur[2]=h8_2; cur[3]=h8_3; }
+        else if constexpr (N_TILES > 8) {
             v2u32* s_c9_hi = reinterpret_cast<v2u32*>(smem.s_c9_hi);
             cur[0] = smem.s_QX[0 * 256 + tid];
             cur[1] = smem.s_QX[1 * 256 + tid];
@@ -1334,10 +1391,10 @@ fused_gu_qd_kernel(
             v4u32 out_v = smem.s_qout_u4[(wr_r << 4) | (wr_cu4 ^ (wr_r & 7))];
             if ((wr_r >> 3) & 1) out_v = {out_v[2], out_v[3], out_v[0], out_v[1]};
             __builtin_nontemporal_store(
-                out_v, reinterpret_cast<v4u32*>(QH_row_base + (int64_t)wr_r * DE + col_tile * BN + wr_cu4 * 16)
+                out_v, reinterpret_cast<v4u32*>(QH_row_base + (int64_t)wr_r * DE + (int64_t)col_tile * BN + wr_cu4 * 16)
             );
         }
-        if (col_tile + 1 < 10) __syncthreads();
+        if (col_tile + 1 < N_TILES) __syncthreads();
     }
 }
 
@@ -1350,7 +1407,7 @@ std::vector<torch::Tensor> route_tiles(
     check_device(offsets, {});
     TORCH_CHECK(offsets.is_cuda() && offsets.is_contiguous(), "offsets must be contiguous GPU tensor");
     TORCH_CHECK(experts > 0 && experts <= 1024 && bm > 0, "route_tiles requires 0 < experts <= 1024 and bm > 0");
-    TORCH_CHECK(offsets.numel() == experts + 1 && routes >= 0, "invalid route offsets");
+    TORCH_CHECK(offsets.numel() == experts + 1 && routes >= 0 && routes <= INT_MAX, "invalid route offsets");
     c10::OptionalDeviceGuard guard(offsets.device());
     hipStream_t stream = c10::hip::getCurrentHIPStream().stream();
     auto cu_tiles = torch::empty({experts + 1}, offsets.options().dtype(torch::kInt32));
@@ -1374,6 +1431,7 @@ std::vector<torch::Tensor> route_tiles(
             te.data_ptr<int32_t>(), ts.data_ptr<int32_t>(), td.data_ptr<int32_t>(),
             (int)experts, (int)max_tiles, (int)bm); }
     }
+    C10_HIP_CHECK(hipGetLastError());
     return {te, ts, td};
 }
 
@@ -1393,16 +1451,16 @@ void quantize_dynamic_in_tiles(
     int64_t bm
 ) {
     check_device(X, {Q, Scale, Gather, Experts, Starts, Ends, Inverse});
-    TORCH_CHECK(tile_base >= 0 && active >= 0 && tile_base <= INT_MAX && active <= INT_MAX / 64 &&
-                Experts.dim() == 1 && Experts.is_contiguous() && Starts.is_contiguous() && Ends.is_contiguous() &&
-                Experts.numel() >= tile_base + active && Starts.numel() >= tile_base + active &&
-                Ends.numel() >= tile_base + active, "invalid routing tile range");
+    check_tile_range(Experts, Starts, Ends, tile_base, active);
     if (active == 0) return;
     TORCH_CHECK(X.is_cuda() && X.scalar_type() == at::kBFloat16 && X.is_contiguous(), "X must be contiguous GPU BF16");
     TORCH_CHECK(Q.is_cuda() && Q.scalar_type() == at::kChar && Q.is_contiguous(), "Q must be contiguous GPU INT8");
     TORCH_CHECK(Scale.is_cuda() && Scale.scalar_type() == at::kFloat && Scale.is_contiguous(), "Scale must be contiguous GPU FP32");
     TORCH_CHECK(Gather.is_cuda() && Gather.is_contiguous(), "Gather must be contiguous GPU tensor");
-    TORCH_CHECK(X.size(1) == 256 && Q.size(1) == 256 && Inverse.size(1) == 256, "QuantIn requires D=256");
+    TORCH_CHECK(X.dim() >= 2 && Q.dim() == 2 && Inverse.dim() == 2, "QuantIn expects >=2D X and 2D Q/Inverse");
+    const int64_t dh = Q.size(1);
+    TORCH_CHECK(X.size(-1) == dh && Inverse.size(1) == dh, "QuantIn DH mismatch across X, Q, Inverse");
+    TORCH_CHECK(dh == 256 || dh == 512, "QuantIn supports DH in {256, 512}, got ", dh);
     TORCH_CHECK(bm > 0 && bm <= INT_MAX / active && eph > 0 && heads > 0 && Inverse.is_contiguous() &&
                 Inverse.scalar_type() == at::kFloat, "invalid input tile layout");
     TORCH_CHECK(Q.size(0) >= active * bm && Scale.size(0) >= active * bm, "QuantIn row buffer smaller than active*bm");
@@ -1410,20 +1468,25 @@ void quantize_dynamic_in_tiles(
     c10::OptionalDeviceGuard guard(X.device());
     hipStream_t stream = c10::hip::getCurrentHIPStream().stream();
     dim3 grid((unsigned)active);
-    if (Gather.scalar_type() == at::kInt) {
-        { quantize_in_tiles_kernel<8, int32_t><<<grid, dim3(512), 0, stream>>>(
-            reinterpret_cast<const uint16_t*>(X.data_ptr()), Q.data_ptr<int8_t>(), Scale.data_ptr<float>(),
-            Gather.data_ptr<int32_t>(), Experts.data_ptr<int32_t>(), Starts.data_ptr<int32_t>(),
-            Ends.data_ptr<int32_t>(), Inverse.data_ptr<float>(),
-            (int)tile_base, (int)heads, (int)eph, (int)bm); }
-    } else {
-        TORCH_CHECK(Gather.scalar_type() == at::kLong, "Gather must be int32 or int64");
-        { quantize_in_tiles_kernel<8, int64_t><<<grid, dim3(512), 0, stream>>>(
-            reinterpret_cast<const uint16_t*>(X.data_ptr()), Q.data_ptr<int8_t>(), Scale.data_ptr<float>(),
-            Gather.data_ptr<int64_t>(), Experts.data_ptr<int32_t>(), Starts.data_ptr<int32_t>(),
-            Ends.data_ptr<int32_t>(), Inverse.data_ptr<float>(),
-            (int)tile_base, (int)heads, (int)eph, (int)bm); }
-    }
+    auto run_in = [&]<int DH>() {
+        if (Gather.scalar_type() == at::kInt) {
+            quantize_in_tiles_kernel<DH, 8, int32_t><<<grid, dim3(512), 0, stream>>>(
+                reinterpret_cast<const uint16_t*>(X.data_ptr()), Q.data_ptr<int8_t>(), Scale.data_ptr<float>(),
+                Gather.data_ptr<int32_t>(), Experts.data_ptr<int32_t>(), Starts.data_ptr<int32_t>(),
+                Ends.data_ptr<int32_t>(), Inverse.data_ptr<float>(),
+                (int)tile_base, (int)heads, (int)eph, (int)bm);
+        } else {
+            TORCH_CHECK(Gather.scalar_type() == at::kLong, "Gather must be int32 or int64");
+            quantize_in_tiles_kernel<DH, 8, int64_t><<<grid, dim3(512), 0, stream>>>(
+                reinterpret_cast<const uint16_t*>(X.data_ptr()), Q.data_ptr<int8_t>(), Scale.data_ptr<float>(),
+                Gather.data_ptr<int64_t>(), Experts.data_ptr<int32_t>(), Starts.data_ptr<int32_t>(),
+                Ends.data_ptr<int32_t>(), Inverse.data_ptr<float>(),
+                (int)tile_base, (int)heads, (int)eph, (int)bm);
+        }
+    };
+    if (dh == 512) run_in.template operator()<512>();
+    else run_in.template operator()<256>();
+    C10_HIP_CHECK(hipGetLastError());
 }
 
 void fused_gate_up_quant_down(
@@ -1446,10 +1509,7 @@ void fused_gate_up_quant_down(
     int64_t skip_expert
 ) {
     check_device(QX, {XS, WG, WGS, WU, WUS, InvD, QH, SH, Experts, Starts, Ends});
-    TORCH_CHECK(tile_base >= 0 && active >= 0 && tile_base <= INT_MAX && active <= INT_MAX / 64 &&
-                Experts.dim() == 1 && Experts.is_contiguous() && Starts.is_contiguous() && Ends.is_contiguous() &&
-                Experts.numel() >= tile_base + active && Starts.numel() >= tile_base + active &&
-                Ends.numel() >= tile_base + active, "invalid routing tile range");
+    check_tile_range(Experts, Starts, Ends, tile_base, active);
     if (active == 0) return;
     TORCH_CHECK(QX.is_cuda() && QX.scalar_type() == at::kChar && QX.is_contiguous(), "QX must be contiguous GPU INT8");
     TORCH_CHECK(XS.is_cuda() && XS.scalar_type() == at::kFloat && XS.is_contiguous(), "XS must be contiguous GPU FP32");
@@ -1460,16 +1520,22 @@ void fused_gate_up_quant_down(
     TORCH_CHECK(InvD.is_cuda() && InvD.scalar_type() == at::kFloat && InvD.is_contiguous(), "InvD must be contiguous GPU FP32");
     TORCH_CHECK(QH.is_cuda() && QH.scalar_type() == at::kChar && QH.is_contiguous(), "QH must be contiguous GPU INT8");
     TORCH_CHECK(SH.is_cuda() && SH.scalar_type() == at::kFloat && SH.is_contiguous(), "SH must be contiguous GPU FP32");
-    TORCH_CHECK(QX.size(1) == 256 && QH.size(1) == 2560 && InvD.size(1) == 2560, "Fused GU+QD requires DH=256, DE=2560");
+    TORCH_CHECK(QX.dim() == 2 && QH.dim() == 2 && InvD.dim() == 2, "Fused GU+QD expects 2D QX, QH, InvD");
+    const int64_t dh = QX.size(1);
+    const int64_t de = QH.size(1);
+    TORCH_CHECK(InvD.size(1) == de, "Fused GU+QD InvD width mismatch");
+    TORCH_CHECK((dh == 512 && de == 2048) || (dh == 256 && de == 2560) || (dh == 256 && de == 1280),
+                "fused_gate_up_quant_down unsupported (DH, DE)=(", dh, ", ", de, "); supported: (512,2048), (256,2560), (256,1280)");
     TORCH_CHECK(QX.size(0) >= active * 64 && QH.size(0) >= active * 64 && SH.size(0) >= active * 64, "Buffer smaller than active*64");
 
-    TORCH_CHECK(WG.numel() % (256 * 2560) == 0 && WG.numel() == WU.numel(), "invalid gate/up weights");
-    const auto expert_count = WG.numel() / (256 * 2560);
-    TORCH_CHECK(WGS.numel() >= expert_count * (per_channel ? 2560 : 1) &&
-                WUS.numel() >= expert_count * (per_channel ? 2560 : 1), "invalid expert scales");
+    const int64_t expert_count = check_weight_experts(WG, dh, de, "invalid gate/up weights");
+    TORCH_CHECK(check_weight_experts(WU, dh, de, "invalid gate/up weights") == expert_count, "invalid gate/up weights");
+    TORCH_CHECK(static_sq ? (XS.numel() >= expert_count) : (XS.size(0) >= active * 64), "XS scale buffer too small");
+    TORCH_CHECK(WGS.numel() >= expert_count * (per_channel ? de : 1) &&
+                WUS.numel() >= expert_count * (per_channel ? de : 1) &&
+                InvD.numel() >= expert_count * de, "invalid expert scales");
     c10::OptionalDeviceGuard guard(QX.device());
     hipStream_t stream = c10::hip::getCurrentHIPStream().stream();
-    dim3 grid((unsigned)(active * 4));
     const int8_t* qx_p = QX.data_ptr<int8_t>();
     const float* xs_p = XS.data_ptr<float>();
     const int8_t* wg_p = WG.data_ptr<int8_t>();
@@ -1483,31 +1549,20 @@ void fused_gate_up_quant_down(
     const int32_t* st_p = Starts.data_ptr<int32_t>();
     const int32_t* en_p = Ends.data_ptr<int32_t>();
 
-    if (per_channel) {
-        if (static_sq) {
-            { fused_gu_qd_kernel<true, true><<<grid, dim3(256), 0, stream>>>(
+    dim3 grid((unsigned)(active * 4));
+    dispatch_moe_shape(dh, de, [&]<int DH, int DE>() {
+        dispatch_pc_sq<DH, DE>(per_channel, static_sq, [&]<int D0, int D1, bool PC, bool SQ>() {
+            fused_gu_qd_kernel<D0, D1, PC, SQ><<<grid, dim3(256), 0, stream>>>(
                 qx_p, xs_p, wg_p, wgs_p, wu_p, wus_p, invd_p, qh_p, sh_p, exp_p, st_p, en_p,
-                (int)tile_base, (int)active, (int)skip_expert); }
-        } else {
-            { fused_gu_qd_kernel<true, false><<<grid, dim3(256), 0, stream>>>(
-                qx_p, xs_p, wg_p, wgs_p, wu_p, wus_p, invd_p, qh_p, sh_p, exp_p, st_p, en_p,
-                (int)tile_base, (int)active, (int)skip_expert); }
-        }
-    } else {
-        if (static_sq) {
-            { fused_gu_qd_kernel<false, true><<<grid, dim3(256), 0, stream>>>(
-                qx_p, xs_p, wg_p, wgs_p, wu_p, wus_p, invd_p, qh_p, sh_p, exp_p, st_p, en_p,
-                (int)tile_base, (int)active, (int)skip_expert); }
-        } else {
-            { fused_gu_qd_kernel<false, false><<<grid, dim3(256), 0, stream>>>(
-                qx_p, xs_p, wg_p, wgs_p, wu_p, wus_p, invd_p, qh_p, sh_p, exp_p, st_p, en_p,
-                (int)tile_base, (int)active, (int)skip_expert); }
-        }
-    }
+                (int)tile_base, (int)active, (int)skip_expert);
+        });
+    });
+    C10_HIP_CHECK(hipGetLastError());
 }
 
 
-// 2 rows/CTA x 128 threads/row (2 BF16s per thread), NT load+store, exact TOP_K=6 FP32 left-to-right sum.
+// DH=256: 2 rows/CTA x 128 threads/row; DH=512: 1 row/CTA x 256 threads/row; exact FP32 left-to-right sum.
+template <int TOP_K, int DH>
 __global__ void __launch_bounds__(256)
 route_reduce_kernel(
     const uint16_t* __restrict__ routed,
@@ -1516,30 +1571,96 @@ route_reduce_kernel(
     int64_t stride_y_s,
     int64_t stride_y_h,
     int64_t sequence,
-    int64_t total_head_tokens
+    int64_t total_head_tokens,
+    int runtime_top_k
 ) {
+    static_assert(DH == 256 || DH == 512, "route_reduce_kernel supports DH in {256, 512}");
+    constexpr int ROWS_PER_BLK = (DH == 256) ? 2 : 1;
     int tid = threadIdx.x;
-    int r_in_blk = tid >> 7;
-    int lane = tid & 127;
-    int64_t hw = (int64_t)blockIdx.x * 2 + r_in_blk;
+    int r_in_blk = (ROWS_PER_BLK == 2) ? (tid >> 7) : 0;
+    int lane = (ROWS_PER_BLK == 2) ? (tid & 127) : tid;
+    int64_t hw = (int64_t)blockIdx.x * ROWS_PER_BLK + r_in_blk;
     if (hw >= total_head_tokens) return;
-    int col = lane * 2;
+    int64_t col = (int64_t)lane * 2;
     int64_t head_id = hw / sequence;
     int64_t token_id = hw - head_id * sequence;
-    int64_t rbase = hw * 6;
+    int k_eff = (TOP_K > 0) ? TOP_K : runtime_top_k;
+    int64_t rbase = hw * (int64_t)k_eff;
     float a0 = 0.0f, a1 = 0.0f;
+    if constexpr (TOP_K > 0) {
     #pragma unroll
-    for (int s = 0; s < 6; ++s) {
+    for (int s = 0; s < TOP_K; ++s) {
         uint32_t v = __builtin_nontemporal_load(
             reinterpret_cast<const uint32_t*>(routed + (rbase + s) * stride_routed_t + col)
         );
         a0 += bf16_low_to_f32(v);
         a1 += bf16_high_to_f32(v);
     }
+    } else {
+        for (int s = 0; s < runtime_top_k; ++s) {
+            uint32_t v = __builtin_nontemporal_load(
+                reinterpret_cast<const uint32_t*>(routed + (rbase + s) * stride_routed_t + col)
+            );
+            a0 += bf16_low_to_f32(v);
+            a1 += bf16_high_to_f32(v);
+        }
+    }
     __builtin_nontemporal_store(
         pack_bf16_pair_perm(a0, a1),
         reinterpret_cast<uint32_t*>(y + token_id * stride_y_s + head_id * stride_y_h + col)
     );
+}
+
+template <int DH>
+static void dispatch_route_reduce(
+    const uint16_t* r_p, uint16_t* o_p,
+    int64_t sr, int64_t sys, int64_t syh,
+    int64_t sequence, int64_t total, int64_t top_k, hipStream_t stream
+) {
+    constexpr int ROWS_PER_BLK = (DH == 256) ? 2 : 1;
+    const int64_t blocks = (total + ROWS_PER_BLK - 1) / ROWS_PER_BLK;
+    TORCH_CHECK(blocks <= UINT_MAX, "route_reduce grid exceeds UINT_MAX");
+    dim3 grid((unsigned)blocks);
+    if (top_k == 8) {
+        route_reduce_kernel<8, DH><<<grid, dim3(256), 0, stream>>>(r_p, o_p, sr, sys, syh, sequence, total, 8);
+    } else if (top_k == 6) {
+        route_reduce_kernel<6, DH><<<grid, dim3(256), 0, stream>>>(r_p, o_p, sr, sys, syh, sequence, total, 6);
+    } else {
+        route_reduce_kernel<0, DH><<<grid, dim3(256), 0, stream>>>(r_p, o_p, sr, sys, syh, sequence, total, (int)top_k);
+    }
+}
+
+void route_reduce(
+    torch::Tensor routed,
+    torch::Tensor output,
+    int64_t sequence,
+    int64_t heads,
+    int64_t top_k
+) {
+    check_device(routed, {output});
+    TORCH_CHECK(sequence >= 0 && heads >= 0 && output.dim() == 3 && output.size(0) == sequence &&
+                output.size(1) == heads && routed.dim() == 2, "invalid route_reduce layout");
+    if (sequence == 0 || heads == 0) return;
+    TORCH_CHECK(top_k > 0 && top_k <= INT_MAX, "route_reduce requires 0 < top_k <= INT_MAX");
+    TORCH_CHECK(routed.is_cuda() && routed.scalar_type() == at::kBFloat16, "routed must be GPU BF16");
+    TORCH_CHECK(output.is_cuda() && output.scalar_type() == at::kBFloat16, "output must be GPU BF16");
+    const int64_t dh = routed.size(1);
+    TORCH_CHECK((dh == 256 || dh == 512) && output.size(2) == dh, "route_reduce supports DH in {256, 512}");
+    const int64_t total = output.numel() / dh;
+    TORCH_CHECK(routed.size(0) / top_k >= total, "routed rows smaller than sequence*heads*top_k");
+    TORCH_CHECK(routed.stride(1) == 1 && output.stride(2) == 1, "route_reduce requires unit inner stride");
+    int64_t sr = routed.stride(0), sys = output.stride(0), syh = output.stride(1);
+    TORCH_CHECK((sr & 1) == 0 && (sys & 1) == 0 && (syh & 1) == 0, "route_reduce requires even outer strides");
+    c10::OptionalDeviceGuard guard(routed.device());
+    hipStream_t stream = c10::hip::getCurrentHIPStream().stream();
+    const uint16_t* r_p = reinterpret_cast<const uint16_t*>(routed.data_ptr());
+    uint16_t* o_p = reinterpret_cast<uint16_t*>(output.data_ptr());
+    if (dh == 512) {
+        dispatch_route_reduce<512>(r_p, o_p, sr, sys, syh, sequence, total, top_k, stream);
+    } else {
+        dispatch_route_reduce<256>(r_p, o_p, sr, sys, syh, sequence, total, top_k, stream);
+    }
+    C10_HIP_CHECK(hipGetLastError());
 }
 
 void top6_route_reduce(
@@ -1548,26 +1669,7 @@ void top6_route_reduce(
     int64_t sequence,
     int64_t heads
 ) {
-    check_device(routed, {output});
-    TORCH_CHECK(sequence >= 0 && heads >= 0 && output.dim() == 3 && output.size(0) == sequence &&
-                output.size(1) == heads && routed.dim() == 2 && routed.size(0) / 6 >= output.numel() / 256,
-                "invalid top-6 route layout");
-    if (sequence == 0 || heads == 0) return;
-    TORCH_CHECK(routed.is_cuda() && routed.scalar_type() == at::kBFloat16, "routed must be GPU BF16");
-    TORCH_CHECK(output.is_cuda() && output.scalar_type() == at::kBFloat16, "output must be GPU BF16");
-    TORCH_CHECK(routed.size(1) == 256 && output.size(2) == 256, "top6_route_reduce requires DH=256");
-    TORCH_CHECK(routed.stride(1) == 1 && output.stride(2) == 1, "top6_route_reduce requires unit inner stride");
-    int64_t sr = routed.stride(0), sys = output.stride(0), syh = output.stride(1);
-    TORCH_CHECK((sr & 1) == 0 && (sys & 1) == 0 && (syh & 1) == 0, "top6_route_reduce requires even outer strides");
-    c10::OptionalDeviceGuard guard(routed.device());
-    hipStream_t stream = c10::hip::getCurrentHIPStream().stream();
-    int64_t total = sequence * heads;
-    dim3 grid((unsigned)((total + 1) / 2));
-    { route_reduce_kernel<<<grid, dim3(256), 0, stream>>>(
-        reinterpret_cast<const uint16_t*>(routed.data_ptr()),
-        reinterpret_cast<uint16_t*>(output.data_ptr()),
-        sr, sys, syh, sequence, total
-    ); }
+    route_reduce(routed, output, sequence, heads, 6);
 }
 
 } // namespace aiter
@@ -1585,6 +1687,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("x"), pybind11::arg("q"), pybind11::arg("scale"), pybind11::arg("gather"), pybind11::arg("experts"), pybind11::arg("starts"), pybind11::arg("ends"), pybind11::arg("inverse"), pybind11::arg("tile_base"), pybind11::arg("active"), pybind11::arg("heads"), pybind11::arg("eph"), pybind11::arg("bm") = 64);
     m.def("fused_gate_up_quant_down", &aiter::fused_gate_up_quant_down,
           pybind11::arg("qx"), pybind11::arg("xs"), pybind11::arg("wg"), pybind11::arg("wgs"), pybind11::arg("wu"), pybind11::arg("wus"), pybind11::arg("invd"), pybind11::arg("qh"), pybind11::arg("sh"), pybind11::arg("experts"), pybind11::arg("starts"), pybind11::arg("ends"), pybind11::arg("tile_base"), pybind11::arg("active"), pybind11::arg("per_channel") = true, pybind11::arg("static_sq") = false, pybind11::arg("skip_expert") = -1);
+    m.def("route_reduce", &aiter::route_reduce,
+          pybind11::arg("routed"), pybind11::arg("output"), pybind11::arg("sequence"), pybind11::arg("heads"), pybind11::arg("top_k") = 6);
     m.def("top6_route_reduce", &aiter::top6_route_reduce,
           pybind11::arg("routed"), pybind11::arg("output"), pybind11::arg("sequence"), pybind11::arg("heads"));
 }

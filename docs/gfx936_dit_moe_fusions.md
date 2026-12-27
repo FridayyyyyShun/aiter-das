@@ -29,20 +29,24 @@ INT8 scale reductions follow the original inference kernels.
 
 ## Tiled W8A8 MoE
 
-Import `aiter.ops.tiled_moe_w8a8`. This backend uses head width 256, expert
-width 2560 and 64-row GEMM tiles. Pass contiguous buffers in the native
-packed projection layout. A tensor with the same dimensions in a different
-weight packing is incompatible.
+Import `aiter.ops.tiled_moe_w8a8`. This backend supports `(DH, DE)` in
+`{(512, 2048), (256, 2560), (256, 1280)}` with 64-row GEMM tiles, 64-bit global
+element offsets (safe beyond `routes * DH > 2^31`), non-temporal output stores
+with `G_M=16` tile swizzle on `gate_up` and `DH=512` `down_project_scatter`, and
+generic `top_k` route reduction (with fast specializations for `top_k in {6, 8}`). Pass
+contiguous buffers in the native packed projection layout. A tensor with the
+same dimensions in a different weight packing is incompatible.
 
 | Entry point | Operation |
 |---|---|
 | `route_tiles` | Build INT32 expert IDs, start offsets and end offsets from monotonic per-expert route offsets. Unused tiles have expert ID -1. |
-| `quantize_dynamic_in_tiles` | Gather each routed token and expert head, smooth and quantize the input tile. |
-| `gate_up` | Run paired gate/up INT8 projections and the activation, writing BF16 hidden rows. |
-| `quantize_dynamic_down_tiles` | Smooth and quantize the expert hidden rows, optionally packing K in groups of 64 or 128. |
+| `quantize_dynamic_in_tiles` | Gather each routed token and expert head, smooth and quantize the input tile (`DH in {256, 512}`). |
+| `gate_up` | Run paired gate/up INT8 projections and exact SwiGLU7 activation, writing BF16 hidden rows with non-temporal stores and `G_M=16` swizzle. |
+| `quantize_dynamic_down_tiles` | 0-LDS 8-warp smooth and dynamic INT8 quantization of expert hidden rows (`DE in {1280, 2048, 2560}`), optionally packing K in groups of 64 or 128. |
 | `fused_gate_up_quant_down` | Combine gate/up, activation and down-input quantization. |
-| `down_project_scatter` | Run the expert down projection, multiply by route probability and scatter BF16 outputs. |
-| `top6_route_reduce` | Sum six routed BF16 results per head/token in FP32 and write [sequence, heads, 256]. |
+| `down_project_scatter` | Run the expert down projection (`G_M=16` 2D col-tile swizzle for `DH=512`), multiply by route probability and scatter BF16 outputs with int64 indexing. |
+| `route_reduce` | Sum `top_k` routed BF16 results per head/token in FP32 and write `[sequence, heads, DH]` (`DH in {256, 512}`, fast paths for `top_k in {6, 8}`). |
+| `top6_route_reduce` | Backward-compatible alias for `route_reduce(..., top_k=6)`. |
 
 All index and metadata tensors are device inputs. Permutation/gather indices
 must address existing rows. Route offsets must start at zero, end at the route
