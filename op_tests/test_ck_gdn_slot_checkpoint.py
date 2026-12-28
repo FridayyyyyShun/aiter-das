@@ -208,9 +208,76 @@ def test_ck_gdn_prefill_slot_hip_graph_replay():
     assert torch.equal(pool_eager, pool_graph)
 
 
+
+@pytest.mark.parametrize("export", [False, True])
+def test_ck_gdn_slot_split_tail_replay(export):
+    """Compare the long packed launch with separate guarded launches."""
+    dev = torch.device("cuda")
+    # The same graph and workspace must also handle changes to the split.
+    shapes = ([63, 64, 3969], [1, 64, 4031])
+    data = _make_inputs(shapes[0], seed=1217)
+    pool = torch.randn(7, 32, 128, 128, device=dev) * 0.1
+    initial = pool.clone()
+    slots = torch.tensor([0, 2, 3], dtype=torch.int32, device=dev)
+    hot = torch.tensor([True, True, False], device=dev)
+    cuts = torch.tensor([0, 0, 3968], device=dev) if export else None
+    dest = torch.tensor([4, 5, 6], device=dev) if export else None
+    args = (*data, pool, slots, hot, cuts, dest)
+    aiter.ck_gdn_prefill_slot(*args)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = aiter.ck_gdn_prefill_slot(*args)
+    for lengths in shapes:
+        for dst, src in zip(data[5:], _build_chunk_meta(lengths, dev)):
+            dst.copy_(src)
+        if export:
+            cuts[2] = (lengths[2] - 1) // 64 * 64
+        pool.copy_(initial)
+        graph.replay()
+        expected = initial.clone()
+        start = 0
+        for i, n in enumerate(lengths):
+            ref = aiter.ck_gdn_prefill_slot(
+                *(x[start : start + n] for x in data[:5]),
+                *_build_chunk_meta([n], dev),
+                expected,
+                slots[i : i + 1],
+                hot[i : i + 1],
+                cuts[i : i + 1] if export else None,
+                dest[i : i + 1] if export else None,
+            )
+            assert torch.equal(out[start : start + n], ref)
+            start += n
+        assert torch.equal(pool, expected)
+
+
 if __name__ == "__main__":
     test_ck_gdn_prefill_slot_cold_warm_and_checkpoint()
     test_ck_gdn_prefill_slot_short_batch_null_slot_and_no_export()
     test_ck_gdn_prefill_slot_input_validation()
     test_ck_gdn_prefill_slot_hip_graph_replay()
     print("ALL PASS: test_ck_gdn_slot_checkpoint")
+
+
+@pytest.mark.parametrize("slot", [0, 1])
+def test_ck_gdn_aligned_single_slot(slot):
+    """The single packed request has no tail, including a NULL slot."""
+    data = _make_inputs([4096])
+    pool = torch.randn(3, 32, 128, 128, device="cuda") * 0.1
+    expected = pool.clone()
+    slots = torch.tensor([slot], dtype=torch.int32, device="cuda")
+    hot = torch.tensor([False], device="cuda")
+    out = aiter.ck_gdn_prefill_slot(*data, pool, slots, hot)
+    # A valid cold slot initialized to zero and a NULL slot have the same
+    # input state. Two short guarded calls provide an independent reference.
+    refs = []
+    for start in (0, 2048):
+        refs.append(aiter.ck_gdn_prefill_slot(
+            *(t[start:start + 2048] for t in data[:5]),
+            *_build_chunk_meta([2048], torch.device("cuda")), expected,
+            torch.ones_like(slots), torch.full_like(hot, bool(start)),
+        ))
+    assert torch.equal(out, torch.cat(refs))
+    assert torch.equal(pool[0], expected[0])
+    if slot:
+        assert torch.equal(pool[1], expected[1])

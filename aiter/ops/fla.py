@@ -651,6 +651,71 @@ def chunk_gated_delta_rule_fwd_sglang(
     )
 
 
+@compile_ops("module_gdn_conv1d_prefill", fc_name="gdn_conv1d_prefill")
+def _gdn_conv1d_prefill(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    state: torch.Tensor,
+    offsets: torch.Tensor,
+    slots: torch.Tensor,
+    history: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+    max_seqlen: int = 0,
+    ctas_per_cu: int = 0,
+    mixed: bool = False,
+) -> torch.Tensor:
+    ...
+
+
+def gdn_conv1d_prefill_mixed(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    state: torch.Tensor,
+    offsets: torch.Tensor,
+    slots: torch.Tensor,
+    history: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+    max_seqlen: int = 0,
+    ctas_per_cu: int = 0,
+) -> torch.Tensor:
+    """Return interleaved BF16 [T,8192] for the fused post-conv consumer.
+
+    Uses the same slot contract as gdn_conv1d_prefill. The innermost state
+    dimensions may be DS or transposed SD. Only the first three history
+    entries are updated. max_seqlen is a CPU hint, never read from device.
+    """
+    return _gdn_conv1d_prefill(
+        x, weight, state, offsets, slots, history, bias, max_seqlen, ctas_per_cu, True
+    ).view_as(x)
+
+
+def gdn_conv1d_prefill(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    state: torch.Tensor,
+    offsets: torch.Tensor,
+    slots: torch.Tensor,
+    history: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+    max_seqlen: int = 0,
+    ctas_per_cu: int = 0,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Four-tap BF16 causal convolution, SiLU and packed Q/K/V split on gfx936.
+
+    x is [T,8192], weight is [8192,4]. Each sequence owns a distinct positive
+    slot of state [S,8192,H>=3], updated in place. Slot 0 is padding and its output
+    is undefined. Pass int32 device offsets [B+1], slots [B] and bool history
+    [B]. The optional host max_seqlen only sizes the grid. Set ctas_per_cu to
+    6, 20 or 32 to override automatic scheduling.
+    """
+    out = _gdn_conv1d_prefill(
+        x, weight, state, offsets, slots, history, bias, max_seqlen, ctas_per_cu
+    )
+    tokens = x.shape[0]
+    q, k, v = out.split((tokens * 2048, tokens * 2048, tokens * 4096))
+    return q.view(tokens, 16, 128), k.view(tokens, 16, 128), v.view(tokens, 32, 128)
+
+
 @compile_ops("module_gdn_conv_ssm_mtp", fc_name="fused_gdn_conv_ssm_mtp_decode")
 def _fused_gdn_conv_ssm_mtp_decode(
     raw_qkv: torch.Tensor,

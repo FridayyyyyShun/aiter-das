@@ -426,6 +426,18 @@
         "verbose": "False",
         "blob_gen_cmd": "''"
     },
+    "module_gdn_conv1d_prefill": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/gdn_conv1d_prefill_pybind.cpp'",
+            "f'{AITER_CSRC_DIR}/fla/gdn_conv1d_prefill.cu'"
+        ],
+        "flags_extra_cc": [],
+        "flags_extra_hip": ["'-fno-fast-math'", "'-ffp-contract=off'"],
+        "extra_ldflags": "None",
+        "extra_include": [],
+        "verbose": "False",
+        "blob_gen_cmd": "''"
+    },
     "module_gdn_conv_ssm_mtp": {
         "srcs": [
             "f'{AITER_CSRC_DIR}/pybind/gdn_conv_ssm_mtp_pybind.cpp'",

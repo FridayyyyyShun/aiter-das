@@ -673,6 +673,18 @@ t=9008、H16/HV64 → **3621.3 us**（当时 HIPC 侧缺少同粒度入口，未
 - **约束与保护**：`HK=16, HV=32, K=V=128`、BF16 `q/k/v`、FP32 `g/beta/state_pool`；物理槽 `0` 固定为 NULL 保护槽（不读不写），使用 64 位行 stride 支持大显存池地址；`scale=None` 或 `0.0` 默认使用 `1/sqrt(128)`；兼容 CUDA/HIP Graph 回放。
 - **单测**：`pytest -q op_tests/test_ck_gdn_slot_checkpoint.py`（覆盖冷/热混批、短序列 `T<=256`、64-token FP32 checkpoint 精度、`Export=False`、Slot 0 保护及 50 轮 HIP Graph 回放）。
 
+### 8.1 gfx936 长序列调度
+
+当 packed 总长度为 4096–10240 且批量为 1–3 时，首个 Scan 处理完整的 64-token 块，尾块 Scan 在同一 stream 读取 FP32 工作槽并继续递推。每个活动槽必须独占，快照目标不能与活动槽或其他快照写入冲突。快照边界按原始请求长度判定。带余数的 NULL 行没有中间存储，整行交给带边界检查的尾块 Scan。
+
+单请求且总长度整除 64 时可直接省略尾块发射。按照 packed 输入约定，前缀和从 0 开始并结束于 T。多请求不能仅凭总长度判定各请求没有余数。
+
+支持 `CK_TILE_GDN_OUTPUT_HEAD_FIRST` 时，Output 使用 `(16, num_chunks, 1)` 网格，让同一块的 16 个 Q 头相邻执行。其他形状保留原 Scan 和网格，旧版 CK 保留原网格。无需额外 workspace 或回读设备长度。
+
+```bash
+python3 -m pytest -q op_tests/test_ck_gdn_slot_checkpoint.py
+```
+
 ## 代码索引
 
 - [Python 公开接口](../aiter/ops/ck_gdn.py)
