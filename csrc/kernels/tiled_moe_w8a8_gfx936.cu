@@ -33,7 +33,7 @@ static void check_tile_range(
     int64_t tile_base,
     int64_t active
 ) {
-    TORCH_CHECK(tile_base >= 0 && active >= 0 && tile_base <= INT_MAX && active <= INT_MAX / 64 &&
+    TORCH_CHECK(tile_base >= 0 && active >= 0 && active <= INT_MAX / 64 && tile_base <= INT_MAX - active &&
                 Experts.dim() == 1 && Experts.is_contiguous() && Starts.is_contiguous() && Ends.is_contiguous() &&
                 Experts.numel() >= tile_base + active && Starts.numel() >= tile_base + active &&
                 Ends.numel() >= tile_base + active, "invalid routing tile range");
@@ -43,8 +43,17 @@ static int64_t check_weight_experts(
     const torch::Tensor& W, int64_t d0, int64_t d1, const char* msg, bool preshuffled = false
 ) {
     if (preshuffled) {
+        if (W.dim() == 7) {
+            TORCH_CHECK(W.size(1) == d1 / 32 && W.size(2) == d0 / 32 &&
+                        W.size(3) == 4 && W.size(4) == 16 && W.size(5) == 2 && W.size(6) == 8, msg);
+            return W.size(0);
+        }
         if (W.dim() == 5) {
             TORCH_CHECK(W.size(1) == d1 / 32 && W.size(2) == d0 / 32 && W.size(3) == 64 && W.size(4) == 16, msg);
+            return W.size(0);
+        }
+        if (W.dim() == 3) {
+            TORCH_CHECK(W.size(1) == d0 && W.size(2) == d1, msg);
             return W.size(0);
         }
         TORCH_CHECK(W.numel() % (d0 * d1) == 0, msg);
@@ -1673,7 +1682,9 @@ route_cu_tiles_kernel(
 ) {
     __shared__ int32_t s_scan[1024];
     int tid = threadIdx.x;
-    int32_t val = (tid < experts) ? (int32_t)((offsets[tid + 1] - offsets[tid] + bm - 1) / bm) : 0;
+    int32_t val = (tid < experts)
+        ? (int32_t)(((int64_t)offsets[tid + 1] - (int64_t)offsets[tid] + (int64_t)bm - 1) / (int64_t)bm)
+        : 0;
     s_scan[tid] = val;
     __syncthreads();
     for (int off = 1; off < 1024; off <<= 1) {
@@ -1716,11 +1727,11 @@ route_tile_meta_kernel(
         int mid = (lo + hi) >> 1;
         if (s_cu[mid] <= tile) lo = mid; else hi = mid;
     }
-    int32_t e_start = (int32_t)offsets[lo];
-    int32_t e_end = (int32_t)offsets[lo + 1];
+    int64_t e_start = (int64_t)offsets[lo];
+    int64_t e_end = (int64_t)offsets[lo + 1];
     tile_experts[tile] = lo;
-    tile_starts[tile] = e_start + (tile - s_cu[lo]) * bm;
-    tile_ends[tile] = e_end;
+    tile_starts[tile] = (int32_t)(e_start + (int64_t)(tile - s_cu[lo]) * (int64_t)bm);
+    tile_ends[tile] = (int32_t)e_end;
 }
 
 template <int DH, int NUM_WAVES, typename GatherT>

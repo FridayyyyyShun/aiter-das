@@ -1064,9 +1064,7 @@ namespace aiter {
         int fn_stride = fn.stride(0);
         int out_stride = out.dim() > 2 ? out.stride(1) : out.stride(0);
         int split_k = out.dim() > 2 ? out.size(0) : 1;
-        // On HCU (16 KiB union LDS + Pat B 256B/row coalesced X), tile_k=128 is strictly
-        // 0-bit identical to tile_k=64 while achieving ~1.35x higher HBM bandwidth at 4 CTAs/CU.
-        const int eff_tile_k = (tile_k == 64 && (hc_hidden_size % (128 * split_k) == 0)) ? 128 : tile_k;
+        TORCH_CHECK(tile_k == 64 || tile_k == 128, "tile_k must be 64 or 128");
         const int block_size = 256;
         const int warp_size = 64;
         const int m_per_block = block_size / warp_size * 16;
@@ -1135,30 +1133,32 @@ namespace aiter {
                 use_k8_runtime = use_k8_auto;
             }
         }
+        const int eff_tile_n =
+            (forced_tile_n != 0)
+                ? forced_tile_n
+                : ((tile_k == 64)
+                       ? ((cu_num * 2 > m_blocks * split_k || hc_mult3 <= 16) ? 16 : 32)
+                       : ((cu_num > m_blocks * split_k) ? 16 : 32));
         if (std::getenv("AITER_MHC_PRE_TRACE")) {
-            fprintf(stderr, "[mhc_pre_stage1_trace] entry=legacy arch=%s m=%d hc_hidden=%d tile_k=%d split_k=%d auto=%d mmac_k=%d\n",
-                    gfx_arch.c_str(), m, hc_hidden_size, tile_k, split_k,
+            fprintf(stderr, "[mhc_pre_stage1_trace] entry=legacy arch=%s m=%d hc_hidden=%d tile_k=%d tile_n=%d split_k=%d auto=%d mmac_k=%d\n",
+                    gfx_arch.c_str(), m, hc_hidden_size, tile_k, eff_tile_n, split_k,
                     use_k8_auto ? 1 : 0, use_k8_runtime ? 8 : 4);
         }
 
         if (forced_tile_n == 16) {
-            if (eff_tile_k == 64) {
+            if (tile_k == 64) {
                 MHC_PRE_GEMM_SQRSUM_KERNEL_IMPL_PICK_K(256, 16, 64);
-            } else if (eff_tile_k == 128) {
-                MHC_PRE_GEMM_SQRSUM_KERNEL_IMPL_PICK_K(256, 16, 128);
             } else {
-                TORCH_CHECK(false, "tile_k must be 64 or 128");
+                MHC_PRE_GEMM_SQRSUM_KERNEL_IMPL_PICK_K(256, 16, 128);
             }
         } else if (forced_tile_n == 32) {
-            if (eff_tile_k == 64) {
+            if (tile_k == 64) {
                 MHC_PRE_GEMM_SQRSUM_KERNEL_IMPL_PICK_K(256, 32, 64);
-            } else if (eff_tile_k == 128) {
-                MHC_PRE_GEMM_SQRSUM_KERNEL_IMPL_PICK_K(256, 32, 128);
             } else {
-                TORCH_CHECK(false, "tile_k must be 64 or 128");
+                MHC_PRE_GEMM_SQRSUM_KERNEL_IMPL_PICK_K(256, 32, 128);
             }
         } else {
-            MHC_PRE_GEMM_SQRSUM_KERNEL_DISPATCH(eff_tile_k);
+            MHC_PRE_GEMM_SQRSUM_KERNEL_DISPATCH(tile_k);
         }
     }
 

@@ -39,12 +39,13 @@ same dimensions in a different weight packing is incompatible.
 
 | Entry point | Operation |
 |---|---|
+| `preshuffle_weight` | Offline preshuffle INT8 expert weight `(E, K, N)` to 7D `(E, N//32, K//32, 4, 16, 2, 8)` for direct gfx936 MMAC loads (`out_perm16=True` folds `P(i)=4*(i%4)+i//4` into N-blocks for `hidden_layout=1` without permuting scales or `W_down`). |
 | `route_tiles` | Build INT32 expert IDs, start offsets and end offsets from monotonic per-expert route offsets. Unused tiles have expert ID -1. |
 | `quantize_dynamic_in_tiles` | Gather each routed token and expert head, smooth and quantize the input tile (`DH in {256, 512}`). |
-| `gate_up` | Run paired gate/up INT8 projections and exact SwiGLU7 activation, writing BF16 hidden rows with non-temporal stores and `G_M=16` swizzle. |
-| `quantize_dynamic_down_tiles` | 0-LDS 8-warp smooth and dynamic INT8 quantization of expert hidden rows (`DE in {1280, 2048, 2560}`), optionally packing K in groups of 64 or 128. |
-| `fused_gate_up_quant_down` | Combine gate/up, activation and down-input quantization. |
-| `down_project_scatter` | Run the expert down projection (`G_M=16` 2D col-tile swizzle for `DH=512`), multiply by route probability and scatter BF16 outputs with int64 indexing. |
+| `gate_up` | Run paired gate/up INT8 projections and exact SwiGLU7 activation, writing BF16 hidden rows with non-temporal stores and `G_M=16` swizzle (supports `preshuffled=True` and `hidden_layout=1` zero-`s_out`-LDS output). |
+| `quantize_dynamic_down_tiles` | Smooth and dynamic INT8 quantization of expert hidden rows (`DE in {1280, 2048, 2560}`), supporting `pack_k in {0, 64, 128}` and 1-pass `hidden_layout=1` consumer. |
+| `fused_gate_up_quant_down` | Combine gate/up, activation and down-input quantization (supports `preshuffled=True`). |
+| `down_project_scatter` | Run the expert down projection (`G_M=16` 2D col-tile swizzle for `DH=512`, supports `preshuffled=True`), multiply by route probability and scatter BF16 outputs with int64 indexing. |
 | `route_reduce` | Sum `top_k` routed BF16 results per head/token in FP32 and write `[sequence, heads, DH]` (`DH in {256, 512}`, fast paths for `top_k in {6, 8}`). |
 | `top6_route_reduce` | Backward-compatible alias for `route_reduce(..., top_k=6)`. |
 
