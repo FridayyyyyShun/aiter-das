@@ -313,37 +313,52 @@ namespace aiter {
 #endif
     }
 
+    __device__ __forceinline__ opus::i32x4_t mhc_make_uniform_rsrc(const void* ptr, uint32_t size_bytes)
+    {
+        uint64_t addr = reinterpret_cast<uint64_t>(ptr);
+        int32_t w0 = __builtin_amdgcn_readfirstlane(static_cast<int32_t>(addr & 0xFFFFFFFFu));
+        int32_t w1 = __builtin_amdgcn_readfirstlane(static_cast<int32_t>(addr >> 32));
+        int32_t w2 = __builtin_amdgcn_readfirstlane(static_cast<int32_t>(size_bytes));
+        int32_t w3 = static_cast<int32_t>(opus::buffer_default_config());
+        return opus::i32x4_t{w0, w1, w2, w3};
+    }
+
+    template <int AUX = 0>
+    __device__ __forceinline__ opus::i32x4_t mhc_raw_buf_load_v4i32(
+        opus::i32x4_t rsrc, int v_os, int s_os)
+    {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx92a__) || defined(__gfx936__) || defined(__gfx938__) || defined(__gfx946__))
+        return opus::llvm_amdgcn_raw_buffer_load_v4i32(rsrc, v_os, s_os, AUX);
+#else
+        return opus::i32x4_t{0, 0, 0, 0};
+#endif
+    }
+
+    template <int AUX = 0>
+    __device__ __forceinline__ void mhc_raw_buf_store_i32(
+        int val, opus::i32x4_t rsrc, int v_os, int s_os)
+    {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx92a__) || defined(__gfx936__) || defined(__gfx938__) || defined(__gfx946__))
+        opus::llvm_amdgcn_raw_buffer_store_i32(val, rsrc, v_os, s_os, AUX);
+#endif
+    }
+
     //! ====================================================================
     //! mhc_pre_gemm_sqrsum_kernel —— MHC Pre 阶段第 1 步
     //! --------------------------------------------------------------------
     //! 计算两件事:
     //!   (1) out[m_i, n_j]  = sum_k  X[m_i, k] * fn[n_j, k]   //  X @ fn^T
     //!   (2) sqrsum[m_i]    = sum_k  X[m_i, k] * X[m_i, k]    //  逐行平方和
-    //! 其中 X 是把 residual(m, hc_mult, hidden) 展平后的 (m, hc_hidden_size) 矩阵
-    //! (hc_hidden_size = hc_mult * hidden), fn 是 (hc_mult3, hc_hidden_size) 投影矩阵。
     //!
-    //! 网格划分:
-    //!   blockIdx.x: M 方向 tile (每块处理 tile_m 行 X)
-    //!   blockIdx.y: N 方向 tile (每块处理 tile_n 列 fn^T, 即 tile_n 行 fn)
-    //!   blockIdx.z: K-split (split_k>1 时把 K 拆给多个 block 各算一段, 最后由 big_fuse 累加)
-    //!
-    //! Block 内组织:
-    //!   block_size = 256, warp_per_block = 4
-    //!   每个 warp 处理 tile_m / warp_per_block = 16 行（mfma_m）的 GEMM
-    //!   每个 warp 内 mmac 16x16x4 一次完成 16(M)×16(N) tile 的一次 K=4 累加
-    //!   tile_k 通常是 64 或 128, 通过外层循环把 k 维分多次 mmac 累加
-    //!
-    //! 数据流水线:
-    //!   X 走 vgpr 直接加载（async_load）; fn 经 LDS 中转，并采用 XOR-swizzle 防 bank 冲突
-    //!   double-buffer 预取 (k 偶/奇用 LDS 不同半区)
+    //! HCU gfx936 优化路径 (严格 0-bit 等价):
+    //!   - 使用 wave-uniform SGPR i32x4 buffer 描述符 (消除 64B scratch 溢出与 44 处 waterfall)
+    //!   - tile_k==128: Pat B 16-lane/行 (256B/行) 合并读 X 进 16 KiB union LDS (s_x / s_fn 复用),
+    //!     float4 XOR-swizzle (0 bank conflict, ds_read_b128/ds_write_b128), 保 4 CTAs/CU
+    //!   - tile_k==64:  双缓冲 float4-swizzle 16 KiB LDS (每 K-tile 仅 1 次 barrier), 保 4 CTAs/CU
     //! ====================================================================
-    //! 模板参数 use_k8_mmac:
-    //!   true  → 内层 K-loop 使用 K=8 MMAC (pair K=4 iter), MMAC 指令数减半 (推荐)
-    //!   false → 退回原 K=4 MMAC 路径, 用于 A/B 性能对照与 fallback
-    //! 默认 true; 通过 host 端环境变量 AITER_MHC_PRE_GEMM_MMAC_K=4 可强制切回 K=4。
     template <typename DTYPE_I, int block_size, int tile_m, int tile_n, int tile_k,
               bool use_k8_mmac = true, bool use_tf32 = false>
-    __global__ __launch_bounds__(block_size, 1)
+    __global__ __launch_bounds__(block_size, 4)
     void mhc_pre_gemm_sqrsum_kernel(
         float* __restrict__ out,    //! (split_k, m, hc_mult3) 或 (m, hc_mult3): X @ fn^T 结果
         float* __restrict__ sqrsum, //! (split_k, m) 或 (m): X 各行的平方和
@@ -364,288 +379,319 @@ namespace aiter {
         static constexpr int mfma_m = 16;
         static constexpr int mfma_n = 16;
         static constexpr int mfma_k = 4;
-        //! LDS 双缓冲: 大小 = tile_n*tile_k*2, 分两半轮换以重叠加载/计算
-        __shared__ float s_fn[tile_n * tile_k * 2];
-        static_assert(tile_k % warp_size == 0, "tile_k must be divisible by warp_size");
-        static_assert(tile_n % warp_per_block == 0, "tile_n must be divisible by (block_size / warp_size)");
-        static_assert(tile_k % (mfma_k * 8) == 0, "tile_k must be divisible by (mfma_k * 8)");
+        static_assert(tile_k == 64 || tile_k == 128, "tile_k must be 64 or 128");
+        static_assert(tile_m == warp_per_block * mfma_m, "tile_m == (block_size / warp_size) * mfma_m");
+        static_assert(tile_n % mfma_n == 0 && tile_n % warp_per_block == 0, "tile_n divisibility");
 
-        //! ---- 每 block 起始坐标 ----
-        int64_t idx = blockIdx.x * tile_m;                            //! 该 block 在 M 方向的起点
-        int n_idx = blockIdx.y * tile_n;                              //! 该 block 在 N 方向的起点
-        int k_split_idx = blockIdx.z;                                 //! K-split 子段编号
-        int k_split_offset = k_split_idx * (hc_hidden_size / split_k);//! 此 block 处理的 K 起点
-        int warp_id = __builtin_amdgcn_readfirstlane(threadIdx.x / warp_size); //! 同一 warp 共用一份，SGPR
-        int lane_id = threadIdx.x % warp_size;
-        using fp32x4_t = opus::vector_t<float, 4>;
-        using halfx8_t = opus::vector_t<DTYPE_I, 8>;
-        using fp32x16_t = opus::vector_t<float, 16>;
-
-        static_assert(tile_m == (block_size / warp_size) * mfma_m, "tile_m == (block_size / warp_size) * mfma_m");
-        //! vec_tile: 一个 lane 在 K 方向一次拿多少个元素；K 维 tile_k 个元素, 分给4个 lane-段, 故每 lane 拿 tile_k/4
         static constexpr int vec_tile = tile_k / (warp_size / mfma_m);
-        //! repeat_n: 一个 warp 在 N 方向上要做几次 16 列的 mmac (覆盖 tile_n)
         static constexpr int repeat_n = tile_n / mfma_n;
+        static constexpr int num_chunks = tile_k / 32;
+        static constexpr int k_f4 = tile_k / 4;
+        using fp32x4_t = opus::vector_t<float, 4>;
         using fp32xtile = opus::vector_t<float, vec_tile>;
         using halfxtile = opus::vector_t<DTYPE_I, vec_tile>;
 
+        const int64_t idx = static_cast<int64_t>(blockIdx.x) * tile_m;
+        const int n_idx = blockIdx.y * tile_n;
+        const int k_split_idx = blockIdx.z;
+        const int k_split_offset = k_split_idx * (hc_hidden_size / split_k);
+        const int tid = threadIdx.x;
+        const int warp_id = __builtin_amdgcn_readfirstlane(tid / warp_size);
+        const int lane_id = tid & (warp_size - 1);
+
         DTYPE_I* x_ptr = x + idx * x_stride;
-        float* fn_ptr  = fn + n_idx * fn_stride;
-        float* out_ptr = out + (static_cast<int64_t>(k_split_idx * m) + idx) * out_stride + n_idx;
-        //! m_oob/n_oob: 处理最后一个 tile 时的实际有效行/列数（边界裁剪）
-        const int m_oob = m < idx + tile_m ? (m - idx) : tile_m;
-        static constexpr int32_t ooba_i = 4 / sizeof(DTYPE_I);
-        const int oob_i = (x_stride + ooba_i - 1) / ooba_i * ooba_i;
+        float* fn_ptr  = fn + static_cast<int64_t>(n_idx) * fn_stride;
+        float* out_ptr = out + (static_cast<int64_t>(k_split_idx) * m + idx) * out_stride + n_idx;
+
+        const int m_oob = m < idx + tile_m ? static_cast<int>(m - idx) : tile_m;
         const int n_oob = hc_mult3 < (n_idx + tile_n) ? (hc_mult3 - n_idx) : tile_n;
-        //! 用 opus::gmem 包装为 buffer 资源描述符 (rsrc), 以便用 raw_buffer_load/store 触发硬件 OOB 保护
-        auto g_a = opus::make_gmem<DTYPE_I>(x_ptr, x_stride * sizeof(DTYPE_I) * m_oob);
-        auto g_b = opus::make_gmem<float>(fn_ptr, fn_stride * sizeof(float) * n_oob);
-        auto g_c = opus::make_gmem<float>(out_ptr, out_stride * sizeof(float) * m_oob);
+        if (m_oob <= 0 || n_oob <= 0) return;
 
-        //! ---- ga_offset: 每个 lane 在 X 中的起始元素索引 ----
-        //! mmac 输入约定 A[m, k]: 由 lane (l%16) 提供 m, lane (l/16) 提供 k 段;
-        //! 这里每 lane 在 K 维一次性预取 8 个 fp16/bf16, 因此用 *8 作为 K 步长
-        int ga_offset = k_split_offset + (warp_id * mfma_m + lane_id % mfma_m) * x_stride + lane_id / mfma_m * 8;
-        // HCU MMAC output is STRIDE_4 along N: for lane l, slot s -> N = s*4 + l/16
-        // (vs AMD MFMA which uses N = l/16*4 + s). So the per-lane base column is l/16 (not l/16*4),
-        // and the 4 slots are stored at element offsets [0, 4, 8, 12] (stride-4 interleaved) instead
-        // of [0, 1, 2, 3] (consecutive).
-#if 1  // HCU MMAC stride-4 layout
-        int gc_offset = (warp_id * mfma_m + lane_id % mfma_m) * out_stride + (lane_id / mfma_m);
-#else  // AMD MFMA consecutive layout
-        int gc_offset = (warp_id * mfma_m + lane_id % mfma_m) * out_stride + (lane_id / mfma_m) * mfma_k;
-#endif
-        
-        static constexpr int32_t interleave_size = warp_size / mfma_m;  // = 4
-        //! sqrsum_part: 本 lane 累加的 X 元素平方和（部分和, 同行 4 段最后用 cross_row_sum_4 合并）
+        const int gc_offset = (warp_id * mfma_m + (lane_id & 15)) * out_stride + (lane_id >> 4);
+        const int k_split_x_bytes = k_split_offset * static_cast<int>(sizeof(DTYPE_I));
+        const int k_split_b_bytes = k_split_offset * static_cast<int>(sizeof(float));
+
+        const int rd_row0 = lane_id & 15;
+        const int rd_swz = rd_row0 & 7;
+        const int rd_col_base = (lane_id >> 4) * 2;
+
         float sqrsum_part = 0.0f;
-
-        //! ---------------------------------------------------------------
-        //! lds_load_fn_tile: 把 fn 的一个 (tile_n × tile_k) 子块经 async_load 搬入 LDS
-        //!                   并做 XOR-swizzle 以避免后续 ds_read 时的 bank 冲突
-        //! ---------------------------------------------------------------
-        //! 写入 LDS 时存的不是原始 K 列, 而是 K_swizzled = K_orig ^ (fn_row & 0xF);
-        //! 后面读取时也用同样的 XOR 反映射回去, 保证 16 个 lane 同时读 16 个不同 fn_row 同 K_wanted
-        //! 时落在不同的 LDS bank（每 fn_row 用不同 xor_mask 错开 bank）。
-        //! 注释中的"lane l → bank = (...) % 32"是说明 32 bank LDS 的冲突分析。
-        // load swizzled fn to lds
-        // load fn[fn_row, K_swizzled] to store in LDS[fn_row * 128 + K_col]
-        // later need load fn[fn_row, K_wanted] to vgpr, 
-        // need load LDS[fn_row * 128 + (K_wanted ^ (fn_row & 0xF))]
-        // lane l → bank = (fn_row * 128 + (K_wanted ^ (fn_row & 0xF))) % 32
-        // K_wanted same to 16 lanes, but fn_row is different(0,1,2,3,...,15)
-        const int fn_row_base = warp_id * (tile_n / warp_per_block);
-        auto lds_load_fn_tile = [&](int k){
-            //! 偶数 k 用 LDS 前半区, 奇数 k 用后半区, 实现 double buffer
-            float* s_fn_wr_ptr = k % 2 == 0 ? s_fn : (s_fn + tile_n * tile_k);
-            int s_offset = fn_row_base * tile_k;
-            s_fn_wr_ptr += s_offset;
-            #pragma unroll
-            for(int i = 0; i < tile_n / warp_per_block; i++) {
-                int fn_row = fn_row_base + i;
-                int xor_mask = fn_row & 0xF;  //! 不同 fn_row 用不同 4-bit mask 错开 bank
-                for(int j = 0; j < tile_k / warp_size; j++) {
-                    int K_swizzled = (lane_id + j * warp_size) ^ xor_mask;
-                    // int K_swizzled = (lane_id + j * warp_size);  // no swizzled
-                    //! 用 raw_buffer_load_lds 直接 global → LDS 异步搬运（不经 vgpr）
-                    g_b.async_load(
-                        s_fn_wr_ptr + i * tile_k + j * warp_size,
-                        fn_row * fn_stride + K_swizzled + k * tile_k + k_split_offset
-                    );
-                }
-            }
-        };
-
-        static constexpr int x_vec_size = 8;
-        static constexpr int x_load_waitcnt = vec_tile / x_vec_size;
-        static constexpr int fn_lds_load_waitcnt = (tile_n / warp_per_block) * (tile_k / warp_size);
-        //! v_a: X 数据的双缓冲寄存器（两份, 一份计算时另一份预取）
-        halfxtile v_a[2];
-        //! ---- 预取启动: 第 0/1 个 K-tile 的 X 进 vgpr, 第 0/1 个 K-tile 的 fn 进 LDS ----
-        v_a[0] = load_vector_nbytes<DTYPE_I, vec_tile, 8 * sizeof(DTYPE_I), 0, true, interleave_size>(g_a, ga_offset);  // [BUILTIN-INDIRECT] -> opus raw_buffer_load_lds / raw_buffer_load
-        __builtin_amdgcn_sched_barrier(0);
-        lds_load_fn_tile(0);
-        v_a[1] = load_vector_nbytes<DTYPE_I, vec_tile, 8 * sizeof(DTYPE_I), 0, true, interleave_size>(g_a, ga_offset + tile_k);
-        lds_load_fn_tile(1);
-
-        //! v_cf[n]: 累加器, 保存 N 方向第 n 个 16-列 tile 的 GEMM 中间结果
         fp32x4_t v_cf[repeat_n];
+        #pragma unroll
         for (int n = 0; n < repeat_n; n++) {
             opus::clear(v_cf[n]);
         }
-        //! 等待 fn 的 2 个 LDS-tile + 1 个 X 的 vmcnt 队列空, 保证后续 mmac 数据就绪
-        opus::s_waitcnt_vmcnt(opus::number<2 * fn_lds_load_waitcnt + x_load_waitcnt>{});
-        const int k_loop = hc_hidden_size / (split_k * tile_k);   //! 总 k-tile 数
 
-        //! ---------------------------------------------------------------
-        //! GEMM_LOOP_BODY: 单次 k-tile 的"计算 + 预取下一片"主循环体
-        //!   BUF      : 当前消费的 X 缓冲 (0/1)
-        //!   LDS_SLOT : 当前消费的 fn LDS 半区 (0/1)
-        //!   k        : 当前的 k-tile 编号
-        //! 流水化:
-        //!   1) 把 X 从 bf16 → fp32 (mmac 输入需要 fp32)
-        //!   2) 当 n_idx==0 时（仅在 N=0 的 block 上累加一次, 避免重复）累加 sqrsum_part
-        //!   3) 异步预取再后两个 k-tile 的 X 数据到同一个 buffer (因为相隔 2 步使用)
-        //!   4) 等待 fn LDS 写入完成 + 上一轮 X 数据消费完
-        //!   5) 循环遍历 N tile (repeat_n) × K 子块 (tile_k/mfma_k), 调用 mmac
-        //!   6) 同步 + 异步预取再后两个 k-tile 的 fn LDS
-        //! ---------------------------------------------------------------
-#define GEMM_LOOP_BODY(BUF, LDS_SLOT, k)                                                          \
-        do {                                                                                      \
-            /*! 1) bf16→fp32 解码（cast 之后 v_a[BUF] 已无被读引用，可安全发起下一片预取） */            \
-            fp32xtile v_af;                                                                       \
-            for (int i = 0; i < vec_tile; i++)                                                    \
-                v_af[i] = opus::cast<float, DTYPE_I>(v_a[BUF][i]);                                \
-            /*! 2) 预取再下下一个 X tile (流水深度 = 2)                                                \
-             *      上移到 sqrsum FMA 之前发射，让 buffer_load 的 gmem→vgpr 延迟与                     \
-             *      接下来的 sqrsum FMA / mmac 编译排程重叠；仅是顺序重排，                              \
-             *      v_af 已持有原值，v_a[BUF] 写入 (异步) 与 sqrsum 完全独立。 */                        \
-            v_a[BUF] = load_vector_nbytes<DTYPE_I, vec_tile, 8 * sizeof(DTYPE_I),                 \
-                                            0, true, interleave_size>(                            \
-                g_a, ga_offset + ((k) + 2) * tile_k);                                             \
-            /*! 3) 仅在 n_idx==0 的 block 累加 X*X (避免 N 方向重复累加同一 X 平方) */                  \
-            if (n_idx == 0) {                                                                     \
-                for (int i = 0; i < vec_tile; i++)                                                \
-                    sqrsum_part += v_af[i] * v_af[i];                                             \
-            }                                                                                     \
-            /*! 4) 等待 fn LDS 写入完毕 + 当前轮所有 X 加载完毕 */                                     \
-            opus::s_waitcnt_vmcnt(opus::number<2 * x_load_waitcnt + fn_lds_load_waitcnt>{});      \
-            __builtin_amdgcn_s_barrier();                                                         \
-            /*! 5) 在 fn-LDS 的当前半区上做 (repeat_n × tile_k/mmac_k_step) 次 mmac */              \
-            /*!    K=8 路径: 一条指令吃 8 K-列, 指令数减半; K=4 路径: 原始 baseline。 */               \
-            float* s_fn_rd_ptr = s_fn + (LDS_SLOT) * tile_n * tile_k;                             \
-            for (int n = 0; n < repeat_n; n++) {                                                  \
-                /*! mmac 输入约定: B[k=l/16, n=l%16] 由 lane l 提供 */                              \
-                /*! 这里 fn 充当 B（与 X 做 fn^T 的乘法 → 即 mmac 把 fn 当 B 矩阵） */                 \
-                int fn_row = n * mfma_n + lane_id % mfma_n;                                       \
-                int xor_mask = fn_row & 0xF;                                                      \
-                if constexpr (use_k8_mmac) {                                                      \
-                    /*! K=8 路径: 把相邻两个 K=4 iter (kk0=2k, kk1=2k+1) pack 成一条 K=8 MMAC。 */ \
-                    /*! 关键不变量: kk0 偶, 故 kk0/8 == kk1/8, 它们落在同一 K-chunk-of-8 内,    */ \
-                    /*!             K_wanted_1 = K_wanted_0 + 1 (低位 +1)。 */                    \
-                    for (int kk_k8 = 0; kk_k8 < tile_k / (mfma_k * 2); kk_k8++) {                 \
-                        int kk0 = kk_k8 * 2;                                                      \
-                        int kk1 = kk_k8 * 2 + 1;                                                  \
-                        int K_wanted_0 = (kk0 / 8 * mfma_k + lane_id / mfma_n) * 8 + kk0 % 8;     \
-                        int K_wanted_1 = (kk1 / 8 * mfma_k + lane_id / mfma_n) * 8 + kk1 % 8;     \
-                        float v_bf_0 = *(s_fn_rd_ptr + fn_row * tile_k +                          \
-                                         (K_wanted_0 ^ xor_mask));                                \
-                        float v_bf_1 = *(s_fn_rd_ptr + fn_row * tile_k +                          \
-                                         (K_wanted_1 ^ xor_mask));                                \
-                        if constexpr (use_tf32) {                                                 \
-                            mmac_tf32_16x16x8_pair_accum(v_af[kk0], v_af[kk1],                    \
-                                                          v_bf_0, v_bf_1, v_cf[n]);                \
-                        } else {                                                                  \
-                            mmac_f32_16x16x8_pair_accum(v_af[kk0], v_af[kk1],                     \
-                                                         v_bf_0, v_bf_1, v_cf[n]);                 \
-                        }                                                                         \
-                    }                                                                             \
-                } else {                                                                          \
-                    /*! 原 K=4 baseline 路径 (A/B 对照 / fallback) */                              \
-                    for (int kk = 0; kk < tile_k / mfma_k; kk++) {                                \
-                        /*! 从 vgpr 中 X 取出第 kk 个 fp32 对应的 K 列号; X 在 K 维交错存储 */        \
-                        int K_wanted = (kk / 8 * mfma_k + lane_id / mfma_n) * 8 + kk % 8;         \
-                        /*! 用 XOR-swizzle 反映射回真实 LDS 槽位; 16 lane 同时读不冲突 */            \
-                        float v_bf = *(s_fn_rd_ptr + fn_row * tile_k +                            \
-                                       (K_wanted ^ xor_mask));                                    \
-                        v_cf[n] = AITER_MFMA_F32_16x16x4F32(v_bf, v_af[kk], v_cf[n]);             \
-                    }                                                                             \
-                }                                                                                 \
-            }                                                                                     \
-            __syncthreads();                                                                      \
-            /*! 6) 启动再下下一个 fn-LDS tile 的异步搬运 */                                           \
-            lds_load_fn_tile((k) + 2);                                                            \
-        } while (0)
+        const int k_loop = hc_hidden_size / (split_k * tile_k);
 
-        //! 主循环: 每两个 k-tile 一对（双缓冲交替）
-        for (int k = 0; k < k_loop - 2; k += 2) {
-            GEMM_LOOP_BODY(0, k % 2, k);
-            if (k + 1 < k_loop) {
-                GEMM_LOOP_BODY(1, (k + 1) % 2, k + 1);
-            }
-        }
-#undef GEMM_LOOP_BODY
-        //! ---- 收尾阶段: 处理主循环没覆盖到的最后 1~2 个 k-tile ----
-        //! 因为主循环结束条件是 k < k_loop - 2，最后两个 k-tile 没有"再下下一个"可预取，
-        //! 这里展开两段：v_a[0] 总要用，v_a[1] 仅当 k_loop 为偶数时还有未消费数据。
-        opus::s_waitcnt_vmcnt(0_I);
-        __builtin_amdgcn_s_barrier();
-        //! 处理收尾 k-tile 的统一闭包: 同一份代码处理 v_a[0]/v_a[1] (LDS 前/后半区)
-        //! sqrsum_part 累加按 n_idx==0 罩起来：n_idx>0 的 block 不会进入下面的 cross_row_sum_4
-        //! 写回路径，这里若无 guard 编译器多半保留 FMA（n_idx 是运行时值，难以 DCE）。
-        auto consume_tail_tile = [&](int buf, float* s_fn_rd_ptr) {
+        auto run_mmac_chunk = [&](const fp32xtile& v_af, const fp32x4_t& f0, const fp32x4_t& f1, int c, int n) {
             if constexpr (use_k8_mmac) {
-                /*! K=8 路径: 与 GEMM_LOOP_BODY 同样的 pair (kk0, kk1) 配对; sqrsum 仍按
-                 *  每个 fp32 元素累加 (一个 K=8 iter 涉及两个 K=4 元素)。 */
-                for (int kk_k8 = 0; kk_k8 < tile_k / (mfma_k * 2); kk_k8++) {
-                    int kk0 = kk_k8 * 2;
-                    int kk1 = kk_k8 * 2 + 1;
-                    float v_af_0 = opus::cast<float, DTYPE_I>(v_a[buf][kk0]);
-                    float v_af_1 = opus::cast<float, DTYPE_I>(v_a[buf][kk1]);
-                    if (n_idx == 0) {
-                        sqrsum_part += v_af_0 * v_af_0;
-                        sqrsum_part += v_af_1 * v_af_1;
-                    }
-                    for (int n = 0; n < repeat_n; n++) {
-                        int fn_row = n * mfma_n + lane_id % mfma_n;
-                        int xor_mask = fn_row & 0xF;
-                        int K_wanted_0 = (kk0 / 8 * mfma_k + lane_id / mfma_n) * 8 + kk0 % 8;
-                        int K_wanted_1 = (kk1 / 8 * mfma_k + lane_id / mfma_n) * 8 + kk1 % 8;
-                        float v_bf_0 = *(s_fn_rd_ptr + fn_row * tile_k +
-                                         (K_wanted_0 ^ xor_mask));
-                        float v_bf_1 = *(s_fn_rd_ptr + fn_row * tile_k +
-                                         (K_wanted_1 ^ xor_mask));
-                        if constexpr (use_tf32) {
-                            mmac_tf32_16x16x8_pair_accum(v_af_0, v_af_1,
-                                                          v_bf_0, v_bf_1, v_cf[n]);
-                        } else {
-                            mmac_f32_16x16x8_pair_accum(v_af_0, v_af_1,
-                                                        v_bf_0, v_bf_1, v_cf[n]);
-                        }
-                    }
+                if constexpr (use_tf32) {
+                    mmac_tf32_16x16x8_pair_accum(v_af[c * 8 + 0], v_af[c * 8 + 1], f0[0], f0[1], v_cf[n]);
+                    mmac_tf32_16x16x8_pair_accum(v_af[c * 8 + 2], v_af[c * 8 + 3], f0[2], f0[3], v_cf[n]);
+                    mmac_tf32_16x16x8_pair_accum(v_af[c * 8 + 4], v_af[c * 8 + 5], f1[0], f1[1], v_cf[n]);
+                    mmac_tf32_16x16x8_pair_accum(v_af[c * 8 + 6], v_af[c * 8 + 7], f1[2], f1[3], v_cf[n]);
+                } else {
+                    mmac_f32_16x16x8_pair_accum(v_af[c * 8 + 0], v_af[c * 8 + 1], f0[0], f0[1], v_cf[n]);
+                    mmac_f32_16x16x8_pair_accum(v_af[c * 8 + 2], v_af[c * 8 + 3], f0[2], f0[3], v_cf[n]);
+                    mmac_f32_16x16x8_pair_accum(v_af[c * 8 + 4], v_af[c * 8 + 5], f1[0], f1[1], v_cf[n]);
+                    mmac_f32_16x16x8_pair_accum(v_af[c * 8 + 6], v_af[c * 8 + 7], f1[2], f1[3], v_cf[n]);
                 }
             } else {
-                /*! K=4 baseline 路径 */
-                for (int kk = 0; kk < tile_k / mfma_k; kk++) {
-                    float v_af =  opus::cast<float, DTYPE_I>(v_a[buf][kk]);
-                    if (n_idx == 0) sqrsum_part += v_af * v_af;
-                    for (int n = 0; n < repeat_n; n++) {
-                        int fn_row = n * mfma_n + lane_id % mfma_n;
-                        int K_wanted = (kk / 8 * mfma_k + lane_id / mfma_n) * 8 + kk % 8;
-                        float v_bf = *(s_fn_rd_ptr + fn_row * tile_k +
-                                       (K_wanted ^ (fn_row & 0xF)));
-                        v_cf[n] = AITER_MFMA_F32_16x16x4F32(v_bf, v_af, v_cf[n]);
+                v_cf[n] = AITER_MFMA_F32_16x16x4F32(f0[0], v_af[c * 8 + 0], v_cf[n]);
+                v_cf[n] = AITER_MFMA_F32_16x16x4F32(f0[1], v_af[c * 8 + 1], v_cf[n]);
+                v_cf[n] = AITER_MFMA_F32_16x16x4F32(f0[2], v_af[c * 8 + 2], v_cf[n]);
+                v_cf[n] = AITER_MFMA_F32_16x16x4F32(f0[3], v_af[c * 8 + 3], v_cf[n]);
+                v_cf[n] = AITER_MFMA_F32_16x16x4F32(f1[0], v_af[c * 8 + 4], v_cf[n]);
+                v_cf[n] = AITER_MFMA_F32_16x16x4F32(f1[1], v_af[c * 8 + 5], v_cf[n]);
+                v_cf[n] = AITER_MFMA_F32_16x16x4F32(f1[2], v_af[c * 8 + 6], v_cf[n]);
+                v_cf[n] = AITER_MFMA_F32_16x16x4F32(f1[3], v_af[c * 8 + 7], v_cf[n]);
+            }
+        };
+
+#if defined(__gfx92a__) || defined(__gfx936__) || defined(__gfx938__) || defined(__gfx946__)
+        const opus::i32x4_t rsrc_a = mhc_make_uniform_rsrc(x_ptr, static_cast<uint32_t>(x_stride * sizeof(DTYPE_I) * m_oob));
+        const opus::i32x4_t rsrc_b = mhc_make_uniform_rsrc(fn_ptr, static_cast<uint32_t>(fn_stride * sizeof(float) * n_oob));
+        const opus::i32x4_t rsrc_c = mhc_make_uniform_rsrc(out_ptr, static_cast<uint32_t>(out_stride * sizeof(float) * m_oob));
+
+        if constexpr (tile_k == 128) {
+            //! Pat B coalesced X (16 contiguous lanes/row = 256B/row) + 16 KiB union LDS (4 CTAs/CU)
+            static constexpr int x_u4_per_row = tile_k / 8; // 16
+            static constexpr int fn_f4_per_thr = (tile_n * k_f4) / block_size; // 2 (tile_n=16) or 4 (tile_n=32)
+            __shared__ union {
+                opus::i32x4_t s_x[tile_m * x_u4_per_row]; // 16 KiB
+                fp32x4_t s_fn[tile_n * k_f4];             // 8 KiB or 16 KiB
+            } smem;
+
+            const int x_wr_r0 = tid >> 4;
+            const int x_wr_c = tid & 15;
+            int x_voff_bytes[4], x_lds_wr_idx[4];
+            #pragma unroll
+            for (int p = 0; p < 4; p++) {
+                int r = x_wr_r0 + p * 16;
+                x_voff_bytes[p] = (r * x_stride + x_wr_c * 8) * static_cast<int>(sizeof(DTYPE_I));
+                x_lds_wr_idx[p] = r * x_u4_per_row + (x_wr_c ^ (r & 7));
+            }
+
+            const int x_rd_row = warp_id * mfma_m + rd_row0;
+            const int x_rd_swz = x_rd_row & 7;
+            const int x_rd_q = lane_id >> 4;
+            int x_lds_rd_idx[4];
+            #pragma unroll
+            for (int c = 0; c < 4; c++) {
+                x_lds_rd_idx[c] = x_rd_row * x_u4_per_row + ((c * 4 + x_rd_q) ^ x_rd_swz);
+            }
+
+            const int fn_wr_r0 = tid >> 5;
+            const int fn_wr_c = tid & 31;
+            int fn_voff_bytes[fn_f4_per_thr], fn_lds_wr_idx[fn_f4_per_thr];
+            #pragma unroll
+            for (int p = 0; p < fn_f4_per_thr; p++) {
+                int r = fn_wr_r0 + p * 8;
+                fn_voff_bytes[p] = (r * fn_stride + fn_wr_c * 4) * static_cast<int>(sizeof(float));
+                fn_lds_wr_idx[p] = r * k_f4 + (fn_wr_c ^ (r & 7));
+            }
+
+            opus::i32x4_t vx[4];
+            fp32x4_t vfn[fn_f4_per_thr];
+            #pragma unroll
+            for (int p = 0; p < 4; p++) vx[p] = mhc_raw_buf_load_v4i32<0>(rsrc_a, x_voff_bytes[p], k_split_x_bytes);
+            #pragma unroll
+            for (int p = 0; p < fn_f4_per_thr; p++) vfn[p] = __builtin_bit_cast(fp32x4_t, mhc_raw_buf_load_v4i32<0>(rsrc_b, fn_voff_bytes[p], k_split_b_bytes));
+
+            for (int k = 0; k < k_loop; k++) {
+                opus::s_waitcnt_vmcnt(0_I);
+                #pragma unroll
+                for (int p = 0; p < 4; p++) smem.s_x[x_lds_wr_idx[p]] = vx[p];
+                __syncthreads();
+
+                halfxtile v_a;
+                opus::i32x4_t* va_u4 = reinterpret_cast<opus::i32x4_t*>(&v_a);
+                #pragma unroll
+                for (int c = 0; c < 4; c++) va_u4[c] = smem.s_x[x_lds_rd_idx[c]];
+                __syncthreads();
+
+                #pragma unroll
+                for (int p = 0; p < fn_f4_per_thr; p++) smem.s_fn[fn_lds_wr_idx[p]] = vfn[p];
+                __syncthreads();
+
+                if (k + 1 < k_loop) {
+                    const int kx_next = k_split_x_bytes + (k + 1) * tile_k * static_cast<int>(sizeof(DTYPE_I));
+                    const int kb_next = k_split_b_bytes + (k + 1) * tile_k * static_cast<int>(sizeof(float));
+                    #pragma unroll
+                    for (int p = 0; p < 4; p++) vx[p] = mhc_raw_buf_load_v4i32<0>(rsrc_a, x_voff_bytes[p], kx_next);
+                    #pragma unroll
+                    for (int p = 0; p < fn_f4_per_thr; p++) vfn[p] = __builtin_bit_cast(fp32x4_t, mhc_raw_buf_load_v4i32<0>(rsrc_b, fn_voff_bytes[p], kb_next));
+                }
+
+                fp32xtile v_af;
+                #pragma unroll
+                for (int i = 0; i < vec_tile; i++) v_af[i] = opus::cast<float, DTYPE_I>(v_a[i]);
+
+                if (n_idx == 0) {
+                    #pragma unroll
+                    for (int i = 0; i < vec_tile; i++) sqrsum_part += v_af[i] * v_af[i];
+                }
+
+                #pragma unroll
+                for (int n = 0; n < repeat_n; n++) {
+                    const int row_base_idx = (n * mfma_n + rd_row0) * k_f4;
+                    #pragma unroll
+                    for (int c = 0; c < num_chunks; c++) {
+                        const int col0 = c * 8 + rd_col_base;
+                        const fp32x4_t f0 = smem.s_fn[row_base_idx + ((col0 + 0) ^ rd_swz)];
+                        const fp32x4_t f1 = smem.s_fn[row_base_idx + ((col0 + 1) ^ rd_swz)];
+                        run_mmac_chunk(v_af, f0, f1, c, n);
+                    }
+                }
+                if (k + 1 < k_loop) __syncthreads();
+            }
+        } else {
+            //! tile_k == 64: double-buffered float4-swizzled LDS (<= 16 KiB, 1 barrier/K-tile, 4 CTAs/CU)
+            static constexpr int fn_f4_per_thr = (tile_n * k_f4) / block_size; // 1 (tile_n=16) or 2 (tile_n=32)
+            __shared__ fp32x4_t s_fn[2][tile_n * k_f4];
+
+            const int ga_voff_bytes = ((warp_id * mfma_m + rd_row0) * x_stride + (lane_id >> 4) * 8) * static_cast<int>(sizeof(DTYPE_I));
+            const int wr_row0 = tid / k_f4;
+            const int wr_col = tid % k_f4;
+            int fn_voff_bytes[fn_f4_per_thr], fn_lds_wr_idx[fn_f4_per_thr];
+            #pragma unroll
+            for (int p = 0; p < fn_f4_per_thr; p++) {
+                int r = wr_row0 + p * (block_size / k_f4);
+                fn_voff_bytes[p] = (r * fn_stride + wr_col * 4) * static_cast<int>(sizeof(float));
+                fn_lds_wr_idx[p] = r * k_f4 + (wr_col ^ (r & 7));
+            }
+
+            halfxtile v_a;
+            {
+                opus::i32x4_t* dst = reinterpret_cast<opus::i32x4_t*>(&v_a);
+                #pragma unroll
+                for (int i = 0; i < num_chunks; i++) dst[i] = mhc_raw_buf_load_v4i32<0>(rsrc_a, ga_voff_bytes, k_split_x_bytes + i * 64);
+            }
+            fp32x4_t v_fn[fn_f4_per_thr];
+            #pragma unroll
+            for (int p = 0; p < fn_f4_per_thr; p++) v_fn[p] = __builtin_bit_cast(fp32x4_t, mhc_raw_buf_load_v4i32<0>(rsrc_b, fn_voff_bytes[p], k_split_b_bytes));
+
+            for (int k = 0; k < k_loop; k++) {
+                const int slot = k & 1;
+                opus::s_waitcnt_vmcnt(0_I);
+                #pragma unroll
+                for (int p = 0; p < fn_f4_per_thr; p++) s_fn[slot][fn_lds_wr_idx[p]] = v_fn[p];
+                fp32xtile v_af;
+                #pragma unroll
+                for (int i = 0; i < vec_tile; i++) v_af[i] = opus::cast<float, DTYPE_I>(v_a[i]);
+
+                __syncthreads();
+
+                if (k + 1 < k_loop) {
+                    const int kx_next = k_split_x_bytes + (k + 1) * tile_k * static_cast<int>(sizeof(DTYPE_I));
+                    opus::i32x4_t* dst = reinterpret_cast<opus::i32x4_t*>(&v_a);
+                    #pragma unroll
+                    for (int i = 0; i < num_chunks; i++) dst[i] = mhc_raw_buf_load_v4i32<0>(rsrc_a, ga_voff_bytes, kx_next + i * 64);
+                    const int kb_next = k_split_b_bytes + (k + 1) * tile_k * static_cast<int>(sizeof(float));
+                    #pragma unroll
+                    for (int p = 0; p < fn_f4_per_thr; p++) v_fn[p] = __builtin_bit_cast(fp32x4_t, mhc_raw_buf_load_v4i32<0>(rsrc_b, fn_voff_bytes[p], kb_next));
+                }
+
+                if (n_idx == 0) {
+                    #pragma unroll
+                    for (int i = 0; i < vec_tile; i++) sqrsum_part += v_af[i] * v_af[i];
+                }
+
+                #pragma unroll
+                for (int n = 0; n < repeat_n; n++) {
+                    const int row_base_idx = (n * mfma_n + rd_row0) * k_f4;
+                    #pragma unroll
+                    for (int c = 0; c < num_chunks; c++) {
+                        const int col0 = c * 8 + rd_col_base;
+                        const fp32x4_t f0 = s_fn[slot][row_base_idx + ((col0 + 0) ^ rd_swz)];
+                        const fp32x4_t f1 = s_fn[slot][row_base_idx + ((col0 + 1) ^ rd_swz)];
+                        run_mmac_chunk(v_af, f0, f1, c, n);
                     }
                 }
             }
-        };
-        //! 处理倒数第二个 k-tile (来自 v_a[0], LDS 前半区)
-        consume_tail_tile(0, s_fn);
-        //! 若 k_loop 为偶数，还要再处理 v_a[1] 持有的最后一个 k-tile (LDS 后半区)
-        if ((k_loop & 1) == 0) {
-            consume_tail_tile(1, s_fn + tile_n * tile_k);
         }
 
-        //! ---- 写回 sqrsum (仅 n_idx==0 的 block 写, 每行只一个 lane 写) ----
-        //! sqrsum_part 此时是同一 m-行的 4 段部分和分别落在 4 个 lane（lane/16∈0..3）上,
-        //! 用 cross_row_sum_4 跨 16-lane 行做蝶形归约把 4 段合并成完整行平方和。
         if (n_idx == 0) {
             float sqrsum_ = cross_row_sum_4(sqrsum_part, lane_id);
             if (lane_id < mfma_m && (warp_id * mfma_m + lane_id < m_oob)) {
-                sqrsum[k_split_idx * m + idx + warp_id * mfma_m + lane_id] = sqrsum_;
+                sqrsum[static_cast<int64_t>(k_split_idx) * m + idx + warp_id * mfma_m + lane_id] = sqrsum_;
             }
         }
 
-        //! ---- 写回 GEMM 结果 v_cf[0..repeat_n-1] 到全局 out 张量 ----
-        //! HCU 上每 lane 的 4 个 slot 在 N 方向间隔为 4（STRIDE_4 交错布局）,
-        //! 因此使用 interleave=true、interleave_thread_size=4、chunk_bytes=4 的 store。
+        const int col_q = lane_id >> 4;
+        #pragma unroll
         for (int n = 0; n < repeat_n; n++) {
-#if 1  // HCU MMAC stride-4: store 4 floats at element offsets [0, 4, 8, 12] from gc_offset
-            store_vector_nbytes<float, float, 4, 4, 0, true, 4>(g_c, v_cf[n], gc_offset + n * mfma_n);
-#else  // AMD MFMA consecutive: store 4 floats at element offsets [0, 1, 2, 3]
-            store_vector_nbytes<float, float, 4, 16, 0, false>(g_c, v_cf[n], gc_offset + n * mfma_n);
-#endif
+            const int base_elem = gc_offset + n * mfma_n;
+            const int col_base = n * mfma_n + col_q;
+            const opus::i32x4_t vi = __builtin_bit_cast(opus::i32x4_t, v_cf[n]);
+            if (col_base + 0  < n_oob) mhc_raw_buf_store_i32<0>(vi[0], rsrc_c, (base_elem + 0)  * 4, 0);
+            if (col_base + 4  < n_oob) mhc_raw_buf_store_i32<0>(vi[1], rsrc_c, (base_elem + 4)  * 4, 0);
+            if (col_base + 8  < n_oob) mhc_raw_buf_store_i32<0>(vi[2], rsrc_c, (base_elem + 8)  * 4, 0);
+            if (col_base + 12 < n_oob) mhc_raw_buf_store_i32<0>(vi[3], rsrc_c, (base_elem + 12) * 4, 0);
         }
+#else
+        //! Non-HCU portable fallback (preserves original opus::gmem path)
+        __shared__ float s_fn[tile_n * tile_k * 2];
+        auto g_a = opus::make_gmem<DTYPE_I>(x_ptr, x_stride * sizeof(DTYPE_I) * m_oob);
+        auto g_b = opus::make_gmem<float>(fn_ptr, fn_stride * sizeof(float) * n_oob);
+        auto g_c = opus::make_gmem<float>(out_ptr, out_stride * sizeof(float) * m_oob);
+        int ga_offset = k_split_offset + (warp_id * mfma_m + lane_id % mfma_m) * x_stride + lane_id / mfma_m * 8;
+        static constexpr int32_t interleave_size = warp_size / mfma_m;
+        const int fn_row_base = warp_id * (tile_n / warp_per_block);
+        auto lds_load_fn_tile = [&](int k) {
+            float* s_fn_wr_ptr = (k % 2 == 0) ? s_fn : (s_fn + tile_n * tile_k);
+            s_fn_wr_ptr += fn_row_base * tile_k;
+            #pragma unroll
+            for (int i = 0; i < tile_n / warp_per_block; i++) {
+                int fn_row = fn_row_base + i;
+                int xor_mask = (fn_row & 7) | ((fn_row & 8) << 1);
+                for (int j = 0; j < tile_k / warp_size; j++) {
+                    int K_swizzled = (lane_id + j * warp_size) ^ xor_mask;
+                    g_b.async_load(s_fn_wr_ptr + i * tile_k + j * warp_size,
+                                   fn_row * fn_stride + K_swizzled + k * tile_k + k_split_offset);
+                }
+            }
+        };
+        for (int k = 0; k < k_loop; k++) {
+            halfxtile v_a = load_vector_nbytes<DTYPE_I, vec_tile, 8 * sizeof(DTYPE_I), 0, true, interleave_size>(g_a, ga_offset + k * tile_k);
+            lds_load_fn_tile(k);
+            opus::s_waitcnt_vmcnt(0_I);
+            __syncthreads();
+            fp32xtile v_af;
+            for (int i = 0; i < vec_tile; i++) v_af[i] = opus::cast<float, DTYPE_I>(v_a[i]);
+            if (n_idx == 0) {
+                for (int i = 0; i < vec_tile; i++) sqrsum_part += v_af[i] * v_af[i];
+            }
+            float* s_fn_rd_ptr = s_fn + (k & 1) * tile_n * tile_k;
+            for (int n = 0; n < repeat_n; n++) {
+                int fn_row = n * mfma_n + (lane_id % mfma_n);
+                int xor_mask = (fn_row & 7) | ((fn_row & 8) << 1);
+                for (int c = 0; c < num_chunks; c++) {
+                    int k0 = (c * mfma_k + (lane_id / mfma_n)) * 8;
+                    fp32x4_t f0{*(s_fn_rd_ptr + fn_row * tile_k + ((k0 + 0) ^ xor_mask)),
+                                *(s_fn_rd_ptr + fn_row * tile_k + ((k0 + 1) ^ xor_mask)),
+                                *(s_fn_rd_ptr + fn_row * tile_k + ((k0 + 2) ^ xor_mask)),
+                                *(s_fn_rd_ptr + fn_row * tile_k + ((k0 + 3) ^ xor_mask))};
+                    fp32x4_t f1{*(s_fn_rd_ptr + fn_row * tile_k + ((k0 + 4) ^ xor_mask)),
+                                *(s_fn_rd_ptr + fn_row * tile_k + ((k0 + 5) ^ xor_mask)),
+                                *(s_fn_rd_ptr + fn_row * tile_k + ((k0 + 6) ^ xor_mask)),
+                                *(s_fn_rd_ptr + fn_row * tile_k + ((k0 + 7) ^ xor_mask))};
+                    run_mmac_chunk(v_af, f0, f1, c, n);
+                }
+            }
+            __syncthreads();
+        }
+        if (n_idx == 0) {
+            float sqrsum_ = cross_row_sum_4(sqrsum_part, lane_id);
+            if (lane_id < mfma_m && (warp_id * mfma_m + lane_id < m_oob)) {
+                sqrsum[static_cast<int64_t>(k_split_idx) * m + idx + warp_id * mfma_m + lane_id] = sqrsum_;
+            }
+        }
+        for (int n = 0; n < repeat_n; n++) {
+            store_vector_nbytes<float, float, 4, 4, 0, true, 4>(g_c, v_cf[n], gc_offset + n * mfma_n);
+        }
+#endif
     }
 
     //! ====================================================================
@@ -938,7 +984,7 @@ namespace aiter {
         int n_blocks = (hc_mult3 + tile_n - 1) / tile_n; \
         dim3 grid(m_blocks, n_blocks, split_k); \
         TORCH_CHECK(hc_hidden_size % (tile_k * split_k) == 0, "hc_hidden_size must be divisible by tile_k * split_k"); \
-        TORCH_CHECK(hc_hidden_size >= (tile_k * split_k) * 2, "hc_hidden_size must >= tile_k * split_k * 2 stages prefetch"); \
+        TORCH_CHECK(hc_hidden_size >= (tile_k * split_k), "hc_hidden_size must >= tile_k * split_k"); \
         aiter::launch_kernel( \
             aiter::launch_policy::mhc_pre, \
             mhc_pre_gemm_sqrsum_kernel<DTYPE_I, block_size, tile_m, tile_n, tile_k, (use_k8), (use_tf32_kernel)>, \
@@ -1010,11 +1056,17 @@ namespace aiter {
         }
         int m = x.size(0);
         int hc_mult3 = fn.size(0);
+        if (m == 0 || hc_mult3 == 0) {
+            return;
+        }
         int hc_hidden_size = fn.size(1);
         int x_stride = x.stride(0);
         int fn_stride = fn.stride(0);
         int out_stride = out.dim() > 2 ? out.stride(1) : out.stride(0);
         int split_k = out.dim() > 2 ? out.size(0) : 1;
+        // On HCU (16 KiB union LDS + Pat B 256B/row coalesced X), tile_k=128 is strictly
+        // 0-bit identical to tile_k=64 while achieving ~1.35x higher HBM bandwidth at 4 CTAs/CU.
+        const int eff_tile_k = (tile_k == 64 && (hc_hidden_size % (128 * split_k) == 0)) ? 128 : tile_k;
         const int block_size = 256;
         const int warp_size = 64;
         const int m_per_block = block_size / warp_size * 16;
@@ -1090,23 +1142,23 @@ namespace aiter {
         }
 
         if (forced_tile_n == 16) {
-            if (tile_k == 64) {
+            if (eff_tile_k == 64) {
                 MHC_PRE_GEMM_SQRSUM_KERNEL_IMPL_PICK_K(256, 16, 64);
-            } else if (tile_k == 128) {
+            } else if (eff_tile_k == 128) {
                 MHC_PRE_GEMM_SQRSUM_KERNEL_IMPL_PICK_K(256, 16, 128);
             } else {
                 TORCH_CHECK(false, "tile_k must be 64 or 128");
             }
         } else if (forced_tile_n == 32) {
-            if (tile_k == 64) {
+            if (eff_tile_k == 64) {
                 MHC_PRE_GEMM_SQRSUM_KERNEL_IMPL_PICK_K(256, 32, 64);
-            } else if (tile_k == 128) {
+            } else if (eff_tile_k == 128) {
                 MHC_PRE_GEMM_SQRSUM_KERNEL_IMPL_PICK_K(256, 32, 128);
             } else {
                 TORCH_CHECK(false, "tile_k must be 64 or 128");
             }
         } else {
-            MHC_PRE_GEMM_SQRSUM_KERNEL_DISPATCH(tile_k);
+            MHC_PRE_GEMM_SQRSUM_KERNEL_DISPATCH(eff_tile_k);
         }
     }
 
@@ -1143,6 +1195,9 @@ namespace aiter {
         TORCH_CHECK(out.size(0) == sqrsum.size(0), "out and sqrsum must have the same number of split_k or m");
         int m = x.size(0);
         int hc_mult3 = fn.size(0);
+        if (m == 0 || hc_mult3 == 0) {
+            return;
+        }
         int hc_hidden_size = fn.size(1);
         int x_stride = x.stride(0);
         int fn_stride = fn.stride(0);

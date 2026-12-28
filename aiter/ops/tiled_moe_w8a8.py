@@ -23,7 +23,36 @@ def quantize_dynamic_down_tiles(
     active: int,
     bm: int = 64,
     pack_k: int = 0,
+    hidden_layout: int = 0,
 ) -> None: ...
+
+
+def preshuffle_weight(w: Tensor, out_perm16: bool = False) -> Tensor:
+    """Offline preshuffle INT8 expert weight (E, K, N) -> 7D (E, N//32, K//32, 4, 16, 2, 8) for gfx936 direct MMAC load.
+
+    Logical output-channel order along N is preserved when ``out_perm16=False`` (default, used by
+    ``down_project_scatter`` and row-major ``hidden_layout=0`` ``gate_up``).
+    When ``out_perm16=True`` (for ``W_gate`` / ``W_up`` paired with ``gate_up(..., hidden_layout=1)``),
+    each 16-column N-block is permuted by ``P(i) = 4*(i%4) + i//4`` so each MMAC lane's 4 outputs
+    land on 4 contiguous original columns — per-channel scales (``wgs``/``wus``), ``inverse_down``,
+    and ``W_down`` still require NO permutation.
+    The contiguous byte layout is also accepted by gate_up/down_project_scatter/fused_gate_up_quant_down
+    when viewed as 5D (E, N//32, K//32, 64, 16) or original 3D (E, K, N).
+    """
+    if w.dim() != 3:
+        raise ValueError(f"preshuffle_weight expects 3D (E, K, N) tensor, got shape {tuple(w.shape)}")
+    e, k, n = w.shape
+    if (k % 32) != 0 or (n % 32) != 0:
+        raise ValueError(f"preshuffle_weight requires K and N divisible by 32, got K={k}, N={n}")
+    if out_perm16:
+        return (
+            w.contiguous()
+            .view(e, k // 32, 4, 8, n // 32, 2, 4, 4)
+            .permute(0, 4, 1, 2, 7, 6, 5, 3)
+            .reshape(e, n // 32, k // 32, 4, 16, 2, 8)
+            .contiguous()
+        )
+    return w.contiguous().view(e, k // 32, 4, 8, n // 32, 2, 16).permute(0, 4, 1, 2, 6, 5, 3).contiguous()
 
 
 @compile_ops(MD_NAME)
@@ -43,6 +72,8 @@ def gate_up(
     per_channel: bool = True,
     static_sq: bool = False,
     skip_expert: int = -1,
+    preshuffled: bool = False,
+    hidden_layout: int = 0,
 ) -> None: ...
 
 
@@ -62,6 +93,7 @@ def down_project_scatter(
     active: int,
     per_channel: bool = True,
     skip_expert: int = -1,
+    preshuffled: bool = False,
 ) -> None: ...
 
 
@@ -111,6 +143,7 @@ def fused_gate_up_quant_down(
     per_channel: bool = True,
     static_sq: bool = False,
     skip_expert: int = -1,
+    preshuffled: bool = False,
 ) -> None: ...
 
 
