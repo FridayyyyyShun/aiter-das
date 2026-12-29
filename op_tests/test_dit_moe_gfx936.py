@@ -629,3 +629,13 @@ def test_sdma_slot_bounds():
         sdma_all_to_all._slot_bounds(99, arena)
     with pytest.raises(ValueError, match="exceeds initialized arena_bytes"):
         sdma_all_to_all._slot_bounds(sdma_all_to_all.SLOT_TAIL, arena - 1)
+
+
+def test_opt_compiler_config_enables_vgpr_flag():
+    """Guard against CI builds dropping -support-768-vgprs=true on gfx936 MoE/mHC modules."""
+    from aiter.jit.core import get_args_of_build
+
+    for mod in ("module_tiled_moe_w8a8_gfx936", "module_mhc"):
+        args = get_args_of_build(mod)
+        hip_flags = " ".join(str(f) for f in args["flags_extra_hip"])
+        assert "-support-768-vgprs=true" in hip_flags, f"{mod} missing 768-vgpr flag: {hip_flags}"
