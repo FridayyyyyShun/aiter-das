@@ -416,7 +416,9 @@ def ck_gdn_prefill_slot(
 
     Reads/updates ``state_pool[state_slots[seq]]`` in place (slot 0 is NULL)
     and optionally writes internal 64-token boundary FP32 checkpoints directly
-    into ``state_pool[checkpoint_slots[seq]]``.
+    into ``state_pool[checkpoint_slots[seq]]``. The device prefix sum starts at
+    zero and may end before the input capacity. Chunk metadata must describe
+    the valid tokens. Only the corresponding output prefix is defined.
     """
     return _ck_gdn_prefill_slot(
         q,
