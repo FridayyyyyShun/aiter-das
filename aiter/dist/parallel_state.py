@@ -155,9 +155,10 @@ def fused_allreduce_rmsnorm_quant_fake(
     gemma_norm: bool = False,
     per_token_int8: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    memory_format = torch.contiguous_format if per_token_int8 else torch.preserve_format
     return (
         torch.empty(inp.shape, dtype=torch.int8 if per_token_int8 else torch.float8_e4m3fn, device=inp.device),
-        torch.empty_like(res_inp),
+        torch.empty_like(res_inp, memory_format=memory_format),
         torch.empty(inp.shape[:-1] + (1,), dtype=torch.float32, device=inp.device),
     )
 
@@ -193,11 +194,12 @@ def fused_allreduce_rmsnorm_quant_emit_bf16_fake(
     gemma_norm: bool = False,
     per_token_int8: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    memory_format = torch.contiguous_format if per_token_int8 else torch.preserve_format
     return (
         torch.empty(inp.shape, dtype=torch.int8 if per_token_int8 else torch.float8_e4m3fn, device=inp.device),
-        torch.empty_like(res_inp),
+        torch.empty_like(res_inp, memory_format=memory_format),
         torch.empty(inp.shape[:-1] + (1,), dtype=torch.float32, device=inp.device),
-        torch.empty_like(res_inp),
+        torch.empty_like(res_inp, memory_format=memory_format),
     )
 
 

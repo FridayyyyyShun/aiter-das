@@ -480,6 +480,12 @@ if __name__ == "__main__":
     if not args.skip_python_check:
         test_group_size_validation_python_check()
 
+    if torch.cuda.is_available():
+        arch = getattr(torch.cuda.get_device_properties(0), "gcnArchName", "").split(":")[0]
+        if arch == "gfx936":
+            logger.warning("Skipping group-level per-group FP8 on gfx936; use the INT8 arch suite for rejection coverage")
+            raise SystemExit(0)
+
     if args.dtype is None:
         l_dtype = [dtypes.d_dtypes[key] for key in l_dtype]
     else:

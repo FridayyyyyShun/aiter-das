@@ -273,7 +273,9 @@ outputs = tensor_model_parallel_fused_allreduce_rmsnorm_quant(
 
 INT8 按 FP32 norm accumulator（累加器）计算每行 `absmax`，`scale = absmax / 127`，反量化为 `q.float() * scale`。舍入采用 round-to-nearest-even（舍入到最近偶数），随后 clamp 到 `[-127, 127]`。零行返回 `scale = 1.0` 和 `q = 0`。NaN 不计入 `absmax`，编码为 `0`。含 Inf 的行返回 `scale = +Inf`，有符号的 Inf 分别编码为 `127` 和 `-127`，该行的有限值编码为 `0`。这些规则应用于 norm 输出。
 
-gfx936 的组级融合入口拒绝 per-token 和 per-group FP8，错误信息包含 `Fused FP8 quantization is unsupported on gfx936`。低层 CAR 的软件 FP8 接口仍供现有调用及回归验证使用。
+组级逐 token INT8 入口接受非连续视图。为避免各 rank（进程）因本地布局不同而选择不同的通信内核，入口会在需要时复制通信输入；进入融合内核前也会按需复制残差和权重，确保张量连续且首地址按 16 字节对齐。量化值、残差、scale（缩放因子）及可选的未量化输出均为连续张量。直接调用低层 INT8 绑定时，调用方仍须满足向量访存对齐和跨 rank 通信一致性约定。
+
+gfx936 的组级入口在选择融合或回退路径之前拒绝逐 token 和逐组 FP8，错误信息包含 `Fused FP8 quantization is unsupported on gfx936`。省略 `quant_type` 也会触发该检查，因为默认值为 `per_token`。可接受逐 token INT8 输出的调用方应显式传入 `quant_type="per_token_int8"`，并按 INT8 重新核对下游接口；这不是逐组 FP8 的等价替代。低层 CAR（Custom AllReduce，自定义全归约）的软件 FP8 接口仍可供现有直接调用及回归验证使用。
 
 三种 native 输出入口分别为 `fused_allreduce_rmsnorm_quant`、`fused_allreduce_rmsnorm_quant_per_group`、`fused_allreduce_rmsnorm_mxfp4_quant`，位于 `aiter.ops.custom_all_reduce`；它们使用 native CAR handle 和预分配输出。普通应用优先使用上面的对象方法或组级封装。
 

@@ -849,12 +849,13 @@ def run_int8(args):
         def check_metadata(result, x, mirror):
             assert result is not None and len(result) == (4 if mirror else 3)
             q, r, scale = result[:3]
-            assert q.dtype == torch.int8 and q.shape == x.shape
-            assert r.dtype == x.dtype and r.shape == x.shape
+            assert q.dtype == torch.int8 and q.shape == x.shape and q.is_contiguous()
+            assert r.dtype == x.dtype and r.shape == x.shape and r.is_contiguous()
             assert scale.dtype == torch.float32 and scale.shape == x.shape[:-1] + (1,)
             assert scale.is_contiguous()
             if mirror:
                 assert result[3].dtype == x.dtype and result[3].shape == x.shape
+                assert result[3].is_contiguous()
 
         def check_reference(result, x, summed, residual, w, gemma, mirror=True):
             check_metadata(result, x, mirror)
@@ -895,6 +896,59 @@ def run_int8(args):
                             result = invoke_fused(x, residual, w, gemma, log=True)
                             check_reference(result, x, summed, residual, w, gemma)
                             del result
+        if case in ('all', 'stages'):
+            # 512 KiB selects two-stage, 521 packs select padded one-stage,
+            # and the FP32 case exercises both its 4-element packs and mirror.
+            for rows, width, dtype in ((64, 4096, torch.bfloat16),
+                                       (65, 4168, torch.bfloat16),
+                                       (24, 4096, torch.float32)):
+                x, residual, w, summed = inputs(rows, width, dtype)
+                result = invoke_fused(x, residual, w, log=True)
+                check_reference(result, x, summed, residual, w, False)
+        if case in ('all', 'layout'):
+            x, residual, w, summed = inputs(3, 4096, torch.bfloat16)
+            transposed = residual.t().contiguous().t()
+            shifted_x = torch.empty(x.numel() + 1, dtype=x.dtype, device=device)[1:].view_as(x).copy_(x)
+            shifted_r = torch.empty(residual.numel() + 1, dtype=x.dtype, device=device)[1:].view_as(residual).copy_(residual)
+            shifted_w = torch.empty(w.numel() + 1, dtype=w.dtype, device=device)[1:].copy_(w)
+            assert all(t.is_contiguous() and t.data_ptr() % 16 == 2 for t in (shifted_x, shifted_r, shifted_w))
+            variants = (
+                ('contiguous', x, residual, w),
+                ('transpose_rank0', x, transposed if rank == 0 else residual, w),
+                ('transpose_rank1', x, transposed if rank == 1 else residual, w),
+                ('transpose_all', x, transposed, w),
+                ('shifted_rank0', shifted_x if rank == 0 else x,
+                 shifted_r if rank == 0 else residual, shifted_w if rank == 0 else w),
+            )
+            for label, a, r, weight in variants:
+                with patch.object(ca, 'custom_fused_ar_rms_quant', wraps=ca.custom_fused_ar_rms_quant) as launch:
+                    result = fused_quant(a, r, weight, eps, quant_type='int8', emit_bf16=True)
+                    assert launch.call_count == 1, (label, rank)
+                    packed = launch.call_args.args[:3]
+                    assert all(t.is_contiguous() and t.data_ptr() % 16 == 0 for t in packed), (label, rank)
+                    if label == 'contiguous':
+                        assert all(t is src for t, src in zip(packed, (a, r, weight)))
+                check_reference(result, a, summed, r, weight, False)
+                print(f'PASS INT8 layout {label} rank={rank}', flush=True)
+        if case in ('all', 'boundaries'):
+            # Default 128 MiB staging and 64 MiB CAR admission; no forced dispatch.
+            for rows, expected in ((8191, (1, 0, 0)), (8192, (0, 1, 0)), (8193, (0, 0, 1))):
+                x = torch.ones((rows, 4096), device=device, dtype=torch.bfloat16)
+                r = torch.zeros_like(x)
+                w = torch.ones_like(x[0])
+                py = comm.pynccl_comm
+                assert py is not None and not py.disabled
+                with patch.object(ca, 'custom_fused_ar_rms_quant', wraps=ca.custom_fused_ar_rms_quant) as fused, patch.object(
+                    ca, 'custom_all_reduce', wraps=ca.custom_all_reduce
+                ) as ordinary, patch.object(py, 'all_reduce', wraps=py.all_reduce) as pynccl:
+                    result = fused_quant(x, r, w, eps, quant_type='int8', emit_bf16=True)
+                    actual = (fused.call_count, ordinary.call_count, pynccl.call_count)
+                    assert actual == expected, (rows, actual, expected)
+                check_metadata(result, x, True)
+                sampled = tuple(t[[0, -1]] for t in result)
+                sample_x = x[[0, -1]]
+                check_reference(sampled, sample_x, torch.full_like(sample_x, world), r[[0, -1]], w, False)
+                print(f'PASS INT8 boundary bytes={rows * 8192} calls={actual} rank={rank}', flush=True)
         if case in ('all', 'fallback'):
             for gemma in (False, True):
                 x, residual, w, summed = inputs(65, 7168, torch.bfloat16)
@@ -941,8 +995,26 @@ def run_int8(args):
 
                 compiled = torch.compile(fn, fullgraph=True)
                 check_reference(compiled(x, residual, w), x, summed, residual, w, False, mirror)
+
+                # 4100 BF16 elements do not satisfy the 16-byte pack width.
+                x_fb, r_fb, w_fb, summed_fb = inputs(3, 4100, torch.bfloat16)
+                r_fb = r_fb.t().contiguous().t()
+
+                def consume(a, b, c):
+                    values = fn(a, b, c)
+                    return tuple(t.view(-1) + (1 if t.is_contiguous() else -1)
+                                 for t in (values[1], *values[3:]))
+
+                with patch.object(ca, 'custom_fused_ar_rms_quant') as launch:
+                    result = fn(x_fb, r_fb, w_fb)
+                    check_reference(result, x_fb, summed_fb, r_fb, w_fb, False, mirror)
+                    compiled_consume = torch.compile(consume, fullgraph=True, backend='eager')
+                    torch.testing.assert_close(compiled_consume(x_fb, r_fb, w_fb), consume(x_fb, r_fb, w_fb), rtol=0, atol=0)
+                    launch.assert_not_called()
         if case in ('all', 'graph'):
             x, residual, w, summed = inputs(65, 7168, torch.bfloat16)
+            if rank == 0:
+                residual = residual.t().contiguous().t()
             warm = invoke_fused(x, residual, w)
             check_reference(warm, x, summed, residual, w, False)
             torch.cuda.synchronize()
@@ -957,6 +1029,7 @@ def run_int8(args):
             for delta in (0.0, 0.5, 0.125):
                 changed, _, _, summed = inputs(65, 7168, torch.bfloat16, delta=delta)
                 x.copy_(changed)
+                residual.fill_(0.127 + delta)
                 graph.replay()
                 check_reference(captured, x, summed, residual, w, False)
                 torch.cuda.synchronize()
@@ -965,18 +1038,19 @@ def run_int8(args):
         if case in ('all', 'arch'):
             x, residual, w, summed = inputs(1, 4096, torch.bfloat16)
             check_reference(invoke_fused(x, residual, w), x, summed, residual, w, False)
-            for scheme in ('per_token', 'per_group'):
+            for scheme in (None, 'per_token', 'per_group'):
+                options = {} if scheme is None else {'quant_type': scheme}
                 if arch == 'gfx936':
                     try:
-                        fused_quant(x, residual, w, eps, quant_type=scheme)
+                        fused_quant(x, residual, w, eps, **options)
                     except ValueError as error:
                         assert 'Fused FP8 quantization is unsupported on gfx936' in str(error)
                     else:
-                        raise AssertionError(f'{scheme} accepted on gfx936')
+                        raise AssertionError(f'{scheme or "default"} accepted on gfx936')
                 else:
-                    q, _, scale = fused_quant(x, residual, w, eps, quant_type=scheme)
+                    q, _, scale = fused_quant(x, residual, w, eps, **options)
                     assert q.dtype == torch.float8_e4m3fn
-                    assert scale.shape == (1, 1 if scheme == 'per_token' else 32)
+                    assert scale.shape == (1, 32 if scheme == 'per_group' else 1)
         torch.cuda.synchronize()
         dist.barrier(group=tp.cpu_group)
         if rank == 0:
@@ -996,7 +1070,8 @@ def main():
     parser.add_argument('--tp6', action='store_true')
     parser.add_argument('--fabric-disabled', action='store_true')
     parser.add_argument('--int8-case', default='all',
-                        choices=['all', 'aliases', 'matrix', 'fallback', 'special', 'compile', 'graph', 'arch'])
+                        choices=['all', 'aliases', 'matrix', 'stages', 'layout', 'boundaries',
+                                 'fallback', 'special', 'compile', 'graph', 'arch'])
     parser.add_argument('--int8-arch', choices=['gfx936', 'gfx938'])
     args = parser.parse_args()
     if args.repeats < 2 or args.close_repeats < 1:

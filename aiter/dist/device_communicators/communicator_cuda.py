@@ -273,6 +273,13 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 )
 
     @staticmethod
+    def _contiguous_aligned_int8_input(tensor):
+        if tensor.is_contiguous() and tensor.data_ptr() % 16 == 0:
+            return tensor
+        # contiguous() can return the same storage-offset view.
+        return tensor.clone(memory_format=torch.contiguous_format)
+
+    @staticmethod
     def _quantize_norm_int8(norm):
         # NaNs do not contribute to the absmax. Infinite values do, and
         # their signed codes are assigned before converting to int8.
@@ -313,26 +320,34 @@ class CudaCommunicator(DeviceCommunicatorBase):
                     or weight_.dtype != input_.dtype or res_inp_.dtype != input_.dtype
                     or weight_.device != input_.device or res_inp_.device != input_.device):
                 raise ValueError("INT8 fusion requires matching input, residual and weight metadata")
+            # Layout is local to each rank; normalize it without changing the
+            # collective selected from the shared input shape and configuration.
+            input_ = self._contiguous_aligned_int8_input(input_)
             total_bytes = input_.numel() * input_.element_size()
             width = weight_.numel()
             pack = 16 // input_.element_size()
             ca = self.ca_comm
             if (ca is not None and not ca.disabled and self.world_size in (2, 4, 8)
-                    and input_.is_contiguous() and res_inp_.is_contiguous() and weight_.is_contiguous()
                     and width <= 16384 and width % pack == 0 and width // pack <= 1024
                     and total_bytes < 64 * 1024 * 1024
                     and ca.should_custom_ar(input_, prefill_support)):
                 result = ca.custom_fused_ar_rms_quant(
-                    input_, res_inp_, weight_, eps, use_1stage=total_bytes <= 128 * 1024,
-                    gemma_norm=gemma_norm, emit_bf16=emit_bf16, quant_dtype=torch.int8,
+                    input_,
+                    self._contiguous_aligned_int8_input(res_inp_),
+                    self._contiguous_aligned_int8_input(weight_),
+                    eps,
+                    use_1stage=total_bytes <= 128 * 1024,
+                    gemma_norm=gemma_norm,
+                    emit_bf16=emit_bf16,
+                    quant_dtype=torch.int8,
                 )
                 if result is not None:
                     return result
 
-            ar_out = self.all_reduce(input_.contiguous(), prefill_support=prefill_support)
-            z = ar_out.float() + res_inp_.float()
+            ar_out = self.all_reduce(input_, prefill_support=prefill_support)
+            z = (ar_out.float() + res_inp_.float()).contiguous()
             norm = z * torch.rsqrt(z.square().mean(-1, keepdim=True) + eps)
-            norm = norm * (weight_.float() + (1 if gemma_norm else 0))
+            norm = (norm * (weight_.float() + (1 if gemma_norm else 0))).contiguous()
             out, scale = self._quantize_norm_int8(norm)
             residual = z.to(input_.dtype)
             return (out, residual, scale, norm.to(input_.dtype)) if emit_bf16 else (out, residual, scale)

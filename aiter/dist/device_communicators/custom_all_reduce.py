@@ -1198,7 +1198,8 @@ class CustomAllreduce:
             bf16_out = None
             bf16_ptr = 0
             if emit_bf16:
-                bf16_out = torch.empty_like(inp)
+                memory_format = torch.contiguous_format if quant_dtype == torch.int8 else torch.preserve_format
+                bf16_out = torch.empty_like(inp, memory_format=memory_format)
                 bf16_ptr = int(bf16_out.data_ptr())
             ops.fused_allreduce_rmsnorm_quant(
                 self._ptr,
@@ -1303,14 +1304,16 @@ class CustomAllreduce:
                 dummy_scale_out = torch.zeros(
                     input.shape[:-1] + (1,), dtype=torch.float32, device=input.device
                 )
+                memory_format = torch.contiguous_format if quant_dtype == torch.int8 else torch.preserve_format
+                dummy_residual = torch.zeros_like(input, memory_format=memory_format)
                 if emit_bf16:
                     return (
                         dummy_out,
-                        torch.zeros_like(input),
+                        dummy_residual,
                         dummy_scale_out,
-                        torch.zeros_like(input),
+                        torch.zeros_like(input, memory_format=memory_format),
                     )
-                return dummy_out, torch.zeros_like(input), dummy_scale_out
+                return dummy_out, dummy_residual, dummy_scale_out
         else:
             return self.fused_ar_rms(
                 input,
