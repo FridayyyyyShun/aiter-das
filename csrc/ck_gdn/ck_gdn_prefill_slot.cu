@@ -18,6 +18,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 
 namespace aiter {
 namespace ck_gdn {
@@ -25,7 +26,29 @@ namespace {
 
 using Scalar    = ck_tile::bf16_t;
 using StateArgs = ck_tile::ChunkDeltaHScanFwdKargs<Scalar>;
-using Policy    = ck_tile::ChunkDeltaHScanPolicy<64, true, true>;
+using Output    = ::gdn::GdnOutputTiledMmacFwdKernel<Scalar, 2, 1, true>;
+
+#ifdef CK_TILE_GDN_OUTPUT_HEAD_FIRST
+// The Slot ABI fixes the layout. Propagate these constants across the
+// kernel boundary to fold the head swizzle and tensor strides.
+struct HeadFirstOutput
+{
+    CK_TILE_DEVICE void operator()(Output::Kargs args) const
+    {
+        args.num_qk_heads    = 16;
+        args.num_value_heads = 32;
+        args.is_varlen       = true;
+        ::gdn::GdnOutputTiledMmacFwdKernel<Scalar, 2, 1, true, false, false, true>{}(args);
+    }
+};
+#endif
+
+enum class ScanPart
+{
+    All,
+    Full,
+    Tail
+};
 
 struct SlotCheckpoint
 {
@@ -36,9 +59,11 @@ struct SlotCheckpoint
     int            rows;
 };
 
-template <bool Export>
+template <bool Export, ScanPart Part>
 struct IndexedScanKernel
 {
+    using Policy = ck_tile::ChunkDeltaHScanPolicy<64, true, Part != ScanPart::Full>;
+
     CK_TILE_DEVICE void operator()(StateArgs      args,
                                    const int32_t* slots,
                                    SlotCheckpoint cp) const
@@ -50,13 +75,43 @@ struct IndexedScanKernel
             false,
             Export>;
         __shared__ typename Pipeline::LdsStorage smem;
+        if constexpr(Part != ScanPart::All)
+        {
+            args.num_qk_heads    = 16;
+            args.num_value_heads = 32;
+        }
         const int seq   = blockIdx.y / args.num_value_heads;
         const int head  = blockIdx.y % args.num_value_heads;
         const int start = args.cu_seqlens[seq];
         const int end   = args.cu_seqlens[seq + 1];
         const int live  = slots[seq];
         const bool valid = live > 0 && live < cp.rows;
-        args.has_initial_state = valid && cp.has_history[seq];
+        // Without checkpoints the unguarded scan only needs a count of
+        // whole blocks. Packed offsets are monotonic and start at zero.
+        constexpr bool count_only = Part == ScanPart::Full && !Export;
+        const int full = count_only ? static_cast<int>(static_cast<unsigned>(end - start) / kChunkSize)
+                                    : (end - start) / kChunkSize;
+        const int mid   = start + full * kChunkSize;
+        if constexpr(Part == ScanPart::Full)
+        {
+            // An aligned NULL row has no handoff and may run entirely here.
+            if(full == 0 || (!valid && mid != end))
+                return;
+        }
+        if constexpr(Part == ScanPart::Tail)
+        {
+            // A partial NULL row has no slot for the handoff. Process its
+            // whole sequence with guards, without touching the shared slot.
+            // Full skips empty rows. Run the zero-chunk pipeline once to
+            // clear a cold live slot, just as the unsplit scan does.
+            const bool clear_empty = start == end && valid && !cp.has_history[seq];
+            if(mid == end && !clear_empty)
+                return;
+        }
+        const int skip  = Part == ScanPart::Tail && valid ? full : 0;
+        const int first = start + skip * kChunkSize;
+        const int last  = Part == ScanPart::Full ? mid : end;
+        args.has_initial_state = valid && (skip != 0 || cp.has_history[seq]);
         args.store_final_state = valid;
         auto* pool = args.final_state;
         if(valid)
@@ -66,6 +121,7 @@ struct IndexedScanKernel
         }
         float*           snapshot = nullptr;
         ck_tile::index_t target   = -1;
+        // A checkpoint at the split is internal to the original sequence.
         if constexpr(Export)
         {
             const int64_t offset = cp.offsets[seq];
@@ -82,15 +138,33 @@ struct IndexedScanKernel
                    head,
                    head / 2,
                    blockIdx.x * Policy::kVTile,
-                   start,
-                   end,
-                   args.chunk_offsets[seq],
-                   (end - start + 63) / 64,
+                   first,
+                   last,
+                   args.chunk_offsets[seq] + skip,
+                   count_only ? full : (last - first + 63) / 64,
                    smem,
                    snapshot,
                    target);
     }
 };
+
+template <bool Export, ScanPart Part>
+void launch_scan(StateArgs state, const int32_t* slots, SlotCheckpoint cp, int batch, hipStream_t stream)
+{
+    using Kernel = IndexedScanKernel<Export, Part>;
+    using Policy = typename Kernel::Policy;
+    auto scan = ck_tile::make_kernel<Policy::kBlockSize, Policy::kBlockPerCu>(
+        Kernel{},
+        dim3(128 / Policy::kVTile, batch * 32),
+        dim3(Policy::kBlockSize),
+        0,
+        state,
+        slots,
+        cp);
+    scan(ck_tile::stream_config{stream, false});
+    const auto err = hipGetLastError();
+    TORCH_CHECK(err == hipSuccess, "ck_gdn_prefill_slot scan failed: ", hipGetErrorString(err));
+}
 
 struct SlotWsLayout
 {
@@ -164,17 +238,23 @@ void launch_prefill_slot_impl(gdn_example::PrefillArguments& args,
                     nullptr,
                     reinterpret_cast<Scalar*>(args.h)};
 
-    auto scan = ck_tile::make_kernel<Policy::kBlockSize, Policy::kBlockPerCu>(
-        IndexedScanKernel<Export>{},
-        dim3(128 / Policy::kVTile, args.num_sequences * args.h_v),
-        dim3(Policy::kBlockSize),
-        0,
-        state,
-        slots,
-        cp);
-    scan(ck_tile::stream_config{stream, false});
+    const bool split = args.t >= 4096 && args.t <= 10240 && args.num_sequences <= 3 &&
+                       std::strncmp(at::cuda::getCurrentDeviceProperties()->gcnArchName,
+                                    "gfx936", 6) == 0;
+    if(split)
+    {
+        // Live slots are exclusive. The stream orders the FP32 handoff
+        // without host reads of cu_seqlens or a second workspace.
+        launch_scan<Export, ScanPart::Full>(state, slots, cp, args.num_sequences, stream);
+        // Graph replay may change the valid length within a fixed allocation.
+        // The tail kernel checks each device-side end offset, even for batch 1.
+        launch_scan<false, ScanPart::Tail>(state, slots, cp, args.num_sequences, stream);
+    }
+    else
+    {
+        launch_scan<Export, ScanPart::All>(state, slots, cp, args.num_sequences, stream);
+    }
 
-    using Output = ::gdn::GdnOutputTiledMmacFwdKernel<Scalar, 2, 1, true>;
     ::gdn::GdnOutputFwdKargs<Scalar> out_args{
         static_cast<const Scalar*>(args.q),
         static_cast<const Scalar*>(args.k),
@@ -191,13 +271,17 @@ void launch_prefill_slot_impl(gdn_example::PrefillArguments& args,
         args.h_qk,
         args.h_v,
         true};
-    auto write_output = ck_tile::make_kernel<Output::kBlockSize, 1>(
-        Output{},
-        dim3(args.num_chunks, args.h_qk, 1),
-        dim3(Output::kBlockSize),
-        0,
-        out_args);
-    write_output(ck_tile::stream_config{stream, false});
+    auto launch_output = [&](auto kernel, dim3 grid) {
+        auto write_output = ck_tile::make_kernel<Output::kBlockSize, 1>(
+            kernel, grid, dim3(Output::kBlockSize), 0, out_args);
+        write_output(ck_tile::stream_config{stream, false});
+    };
+#ifdef CK_TILE_GDN_OUTPUT_HEAD_FIRST
+    if(split)
+        launch_output(HeadFirstOutput{}, dim3(args.h_qk, args.num_chunks));
+    else
+#endif
+        launch_output(Output{}, dim3(args.num_chunks, args.h_qk));
 
     hipError_t err = hipGetLastError();
     TORCH_CHECK(err == hipSuccess,

@@ -238,7 +238,7 @@ def torch_compile_guard(
             aiter_lib = Library("aiter", "FRAGMENT") if aiter_lib is None else aiter_lib
             schema = ""
             if calling_func.__name__ in MANUAL_SCHEMA_OPS:
-                schema = generate_schema(calling_func)
+                schema = generate_schema(calling_func, mutates_args=mutates_args)
             else:
                 sig = inspect.signature(calling_func)
                 if hasattr(torch.library, "infer_schema"):
@@ -256,6 +256,8 @@ def torch_compile_guard(
                         for param_name, param in sig.parameters.items():
                             if param.annotation == torch.Tensor:
                                 mutates_args_custom.append(param_name)
+                    else:
+                        mutates_args_custom = mutates_args
 
                     schema = torch._custom_op.impl.infer_schema(
                         calling_func, mutates_args_custom
