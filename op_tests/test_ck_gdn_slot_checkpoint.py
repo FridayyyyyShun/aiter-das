@@ -250,6 +250,38 @@ def test_ck_gdn_slot_split_tail_replay(export):
         assert torch.equal(pool, expected)
 
 
+@pytest.mark.parametrize("export", [False, True])
+def test_ck_gdn_slot_empty_row_replay(export):
+    """A packed batch may have a live, cold row with no chunks on replay."""
+    dev = torch.device("cuda")
+    data = _make_inputs([4032, 64])
+    pool = torch.full((4, 32, 128, 128), 7.0, device=dev)
+    slots = torch.tensor([1, 2], dtype=torch.int32, device=dev)
+    history = torch.zeros(2, dtype=torch.bool, device=dev)
+    cuts = torch.tensor([64, 0], device=dev) if export else None
+    dest = torch.tensor([3, 0], device=dev) if export else None
+    args = (*data, pool, slots, history, cuts, dest)
+    aiter.ck_gdn_prefill_slot(*args)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        aiter.ck_gdn_prefill_slot(*args)
+
+    # Both batches have 64 chunks. Only the per-request boundaries change.
+    for dst, src in zip(data[5:], _build_chunk_meta([4096, 0], dev)):
+        dst.copy_(src)
+    for slot, warm, expected in ((2, False, 0), (2, True, 7), (0, False, 7)):
+        slots[1] = slot
+        history[1] = warm
+        for replay in (False, True):
+            pool.fill_(7)
+            if replay:
+                graph.replay()
+            else:
+                aiter.ck_gdn_prefill_slot(*args)
+            assert torch.all(pool[2] == expected)
+            assert torch.all(pool[0] == 7)
+
+
 @pytest.mark.parametrize("slot", [0, 1])
 def test_ck_gdn_aligned_single_slot(slot):
     """The single packed request has no tail, including a NULL slot."""

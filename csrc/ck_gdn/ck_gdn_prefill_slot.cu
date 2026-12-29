@@ -102,7 +102,10 @@ struct IndexedScanKernel
         {
             // A partial NULL row has no slot for the handoff. Process its
             // whole sequence with guards, without touching the shared slot.
-            if(mid == end)
+            // Full skips empty rows. Run the zero-chunk pipeline once to
+            // clear a cold live slot, just as the unsplit scan does.
+            const bool clear_empty = start == end && valid && !cp.has_history[seq];
+            if(mid == end && !clear_empty)
                 return;
         }
         const int skip  = Part == ScanPart::Tail && valid ? full : 0;
