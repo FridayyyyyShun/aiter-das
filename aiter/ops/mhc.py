@@ -180,8 +180,14 @@ def mhc_pre(
     tile_m = 128 if use_stage1_m128 else 16 * 4
     # tile_k → 估算 tg_per_cu (target groups per CU, 受 LDS/VGPR 占用约束):
     #   tile_k=64:  tile_n*64*4*2 = 16KB/block  → 4 blocks/CU
-    #   tile_k=128: tile_n*128*4*2 = 32KB/block → 2 blocks/CU
-    tile_k_tg_dict = {128: 2} if use_stage1_m128 else {128: 2, 64: 4}
+    #   tile_k=128: on gfx936 Pat B union LDS is 16KB/block → 4 blocks/CU;
+    #               other arches use 32KB/block → 2 blocks/CU
+    if use_stage1_m128:
+        tile_k_tg_dict = {128: 2}
+    elif gfx == "gfx936":
+        tile_k_tg_dict = {128: 4, 64: 4}
+    else:
+        tile_k_tg_dict = {128: 2, 64: 4}
     num_cu = get_cu_num()
     selected_splitk = 1
     selected_tile_k = 128 if use_stage1_m128 else 64
@@ -236,19 +242,24 @@ def mhc_pre(
 
     # Work-bound regime override:
     #   When num_tg_m >= num_cu the splitk window is already forced to {2}, and both
-    #   (tile_k=64, splitk=2) and (tile_k=128, splitk=2) can land on score==1.0. The
-    #   strict `<` update in the loop above lets whichever is iterated first win.
-    #   Empirically on HCU gfx936/938 tile_k=64 is meaningfully faster in this regime
-    #   because it halves per-block LDS occupancy (tile_n*64*4*2 vs tile_n*128*4*2),
-    #   unlocking ~2x concurrent blocks per CU. Measured stage1 wins (auto vs forced
-    #   tile_k=64) up to ~40% at m=8192,hidden=7168 and consistent ~10% at m=8192
-    #   across hidden_size; large-m/large-hidden cases where auto already picks
-    #   tile_k=64 are unchanged.
-    if not use_stage1_m128 and num_tg_m >= num_cu and selected_tile_k == 128:
-        candidate_tile_k = 64
-        candidate_splitk = 2
+    #   (tile_k=64, splitk=2) and (tile_k=128, splitk=2) can land on score==1.0.
+    #   On non-gfx936 HCU (32KB double-buf LDS for tile_k=128 -> 2 blocks/CU),
+    #   tile_k=64 halves LDS occupancy and unlocks ~2x concurrent blocks/CU.
+    #   On gfx936, Pat B tile_k=128 uses 16KB union LDS (4 blocks/CU) with 256B/row
+    #   coalesced X loads and outperforms tile_k=64 by 1.12x-1.34x for m >= 1024.
+    if not use_stage1_m128 and num_tg_m >= num_cu:
+        if gfx == "gfx936":
+            candidate_tile_k = 128
+            candidate_splitk = selected_splitk
+        elif selected_tile_k == 128:
+            candidate_tile_k = 64
+            candidate_splitk = 2
+        else:
+            candidate_tile_k = selected_tile_k
+            candidate_splitk = selected_splitk
         if (
-            hc_hidden_size % (candidate_splitk * candidate_tile_k) == 0
+            candidate_tile_k != selected_tile_k
+            and hc_hidden_size % (candidate_splitk * candidate_tile_k) == 0
             and (hc_hidden_size // candidate_splitk)
             >= candidate_tile_k * prefetch_stages
         ):
@@ -256,9 +267,9 @@ def mhc_pre(
             selected_splitk = candidate_splitk
 
     # Small/medium DeepSeek MHC stage1 override:
-    # sweep data shows tile_k=64, splitk=32 wins for m<=1024 on hidden=4096/7168.
-    # For m=2048 it only wins on hidden=7168; hidden=4096 regresses from extra split-k work.
-    candidate_tile_k = 64
+    # sweep data shows splitk=32 wins for m<=1024 on hidden=4096/7168 (and m=2048 on hidden=7168).
+    # On gfx936 Pat B tile_k=128 wins for m>=1024 (1.07x-1.24x); keep tile_k=64 for m<1024.
+    candidate_tile_k = 128 if (gfx == "gfx936" and m >= 1024) else 64
     candidate_splitk = 32
     if (
         not use_stage1_m128
