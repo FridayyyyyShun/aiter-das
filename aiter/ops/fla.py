@@ -660,6 +660,7 @@ def _gdn_conv1d_prefill_fake(x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
     "module_gdn_conv1d_prefill",
     fc_name="gdn_conv1d_prefill",
     gen_fake=_gdn_conv1d_prefill_fake,
+    mutates_args=["state"],
 )
 def _gdn_conv1d_prefill(
     x: torch.Tensor,
@@ -691,7 +692,8 @@ def gdn_conv1d_prefill_mixed(
 
     Uses the same slot contract as gdn_conv1d_prefill. The innermost state
     dimensions may be DS or transposed SD. Only the first three history
-    entries are updated. max_seqlen is a CPU hint, never read from device.
+    entries are updated. State must not overlap any input tensor.
+    max_seqlen is a CPU hint, never read from device.
     """
     return _gdn_conv1d_prefill(
         x, weight, state, offsets, slots, history, bias, max_seqlen, ctas_per_cu, True
@@ -712,8 +714,9 @@ def gdn_conv1d_prefill(
     """Four-tap BF16 causal convolution, SiLU and packed Q/K/V split on gfx936.
 
     x is [T,8192], weight is [8192,4]. Each sequence owns a distinct positive
-    slot of state [S,8192,H>=3], updated in place. Slot 0 is padding and its output
-    is undefined. Pass int32 device offsets [B+1], slots [B] and bool history
+    slot of state [S,8192,H>=3], updated in place. State must not overlap any
+    input tensor. Slot 0 is padding and its output is undefined.
+    Pass int32 device offsets [B+1], slots [B] and bool history
     [B]. The optional host max_seqlen only sizes the grid. Set ctas_per_cu to
     6, 20 or 32 to override automatic scheduling.
     """

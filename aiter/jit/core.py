@@ -1151,6 +1151,7 @@ def compile_ops(
     gen_fake: Optional[Callable[..., Any]] = None,
     develop: bool = False,
     tensor_native: Optional[str] = None,
+    mutates_args: typing.Union[list[str], str] = "unknown",
 ):
     def decorator(func):
         func.arg_checked = False
@@ -1376,7 +1377,9 @@ def compile_ops(
 
             return op(*args, **kwargs)
 
-        @torch_compile_guard(device="cuda", gen_fake=gen_fake, calling_func_=func)
+        @torch_compile_guard(
+            device="cuda", gen_fake=gen_fake, calling_func_=func, mutates_args=mutates_args
+        )
         def custom_wrapper(*args, **kwargs):
             return wrapper(*args, **kwargs)
 

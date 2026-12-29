@@ -7,6 +7,7 @@
 #include <torch/extension.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 
 namespace aiter {
@@ -17,6 +18,32 @@ constexpr int kChannels = 8192;
 constexpr int kThreads  = 256;
 constexpr int kWidth    = 4;
 constexpr int kBlocks   = kChannels / (kThreads * kWidth);
+
+// Both DS and SD are dense within each slot. Inputs are dense within each
+// row, but x, slots and the state pool may have gaps between rows.
+void check_state_overlap(const torch::Tensor& state, const torch::Tensor& input, const char* name)
+{
+    const auto      base       = reinterpret_cast<uintptr_t>(state.data_ptr());
+    const uintptr_t slot_bytes = kChannels * state.size(2) * state.element_size();
+    const uintptr_t pitch      = state.stride(0) * state.element_size();
+    const auto      end        = base + (state.size(0) - 1) * pitch + slot_bytes;
+    auto            row        = reinterpret_cast<uintptr_t>(input.data_ptr());
+    const uintptr_t row_bytes  = input.numel() / input.size(0) * input.element_size();
+    const uintptr_t stride     = input.stride(0) * input.element_size();
+    if(row >= end || row + (input.size(0) - 1) * stride + row_bytes <= base)
+        return;
+
+    // Intersecting address ranges are safe only if every input row in the
+    // pool fits entirely in the padding between two slots.
+    for(int64_t i = 0; i < input.size(0) && row < end; ++i, row += stride)
+    {
+        if(row + row_bytes <= base)
+            continue;
+        const auto offset = row < base ? 0 : (row - base) % pitch;
+        TORCH_CHECK(offset >= slot_bytes && row_bytes <= pitch - offset,
+                    "state must not overlap ", name);
+    }
+}
 
 struct Schedule
 {
@@ -295,6 +322,13 @@ torch::Tensor gdn_conv1d_prefill(const torch::Tensor& x,
     TORCH_CHECK(max_seqlen >= 0 && max_seqlen <= tokens, "invalid max_seqlen");
     TORCH_CHECK(ctas_per_cu == 0 || ctas_per_cu == 6 || ctas_per_cu == 20 || ctas_per_cu == 32,
                 "ctas_per_cu must be 0 (auto), 6, 20 or 32");
+    check_state_overlap(state, x, "x");
+    check_state_overlap(state, weight, "weight");
+    if(bias)
+        check_state_overlap(state, *bias, "bias");
+    check_state_overlap(state, offsets, "offsets");
+    check_state_overlap(state, slots, "slots");
+    check_state_overlap(state, history, "history");
     if(!max_seqlen)
         max_seqlen = tokens;
     // Explicit overrides retain the original eight-token tile.

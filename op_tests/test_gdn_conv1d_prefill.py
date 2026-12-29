@@ -149,3 +149,52 @@ def test_prefill_compile_and_null_slot(mixed):
         assert torch.equal(actual[2:], target)
     assert torch.equal(args[2], expected)
     assert torch.equal(args[2][0], initial[0])
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_prefill_aot_inference_weight(mixed):
+    """AOT must only copy back state, never inference-mode weights or bias."""
+    fn = aiter.gdn_conv1d_prefill_mixed if mixed else aiter.gdn_conv1d_prefill
+    x = torch.randn(65, 8192, device="cuda", dtype=torch.bfloat16)
+    with torch.inference_mode():
+        weight = x.new_ones(8192, 4)
+        bias = x.new_ones(8192)
+    state = x.new_zeros(2, 8192, 3)
+    expected = state.clone()
+    offsets = torch.tensor([0, 65], device=x.device, dtype=torch.int32)
+    slots = torch.tensor([1], device=x.device, dtype=torch.int32)
+    history = torch.tensor([False], device=x.device)
+    args = (offsets, slots, history, bias)
+    ref = fn(x, weight, expected, *args)
+    out = torch.compile(fn, backend="aot_eager", fullgraph=True)(x, weight, state, *args)
+    torch.testing.assert_close(out, ref, rtol=0, atol=0)
+    assert torch.equal(state, expected)
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_prefill_state_overlap(mixed):
+    fn = aiter.gdn_conv1d_prefill_mixed if mixed else aiter.gdn_conv1d_prefill
+    # Each slot has one unused row of padding. x may occupy these gaps.
+    buf = torch.randn(2, 4, 8192, device="cuda", dtype=torch.bfloat16)
+    state = buf[:, :3].transpose(1, 2)
+    x = buf[:, 3]
+    weight = x.new_ones(8192, 4)
+    offsets = torch.tensor([0, 2], device=x.device, dtype=torch.int32)
+    slots = torch.tensor([1], device=x.device, dtype=torch.int32)
+    history = torch.tensor([True], device=x.device)
+    args = (offsets, slots, history)
+    expected = state.clone()
+    ref = fn(x.clone(), weight, expected, *args)
+    out = fn(x, weight, state, *args)
+    torch.testing.assert_close(out, ref, rtol=0, atol=0)
+    assert torch.equal(state, expected)
+
+    # The first row fits in the gap but the next overlaps the live slot.
+    before = buf.clone()
+    with pytest.raises(RuntimeError, match="state must not overlap x"):
+        fn(buf.view(-1, 8192)[3:5], weight, state, *args)
+    with pytest.raises(RuntimeError, match="state must not overlap weight"):
+        fn(x, buf[1].view(8192, 4), state, *args)
+    with pytest.raises(RuntimeError, match="state must not overlap bias"):
+        fn(x, weight, state, *args, bias=buf[1, 0])
+    assert torch.equal(buf, before)
