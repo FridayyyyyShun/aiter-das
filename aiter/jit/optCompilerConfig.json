@@ -97,7 +97,8 @@
         "flags_extra_cc": [],
         "flags_extra_hip": [
             "'-ffp-contract=off'",
-            "'-fno-gpu-flush-denormals-to-zero'"
+            "'-fno-gpu-flush-denormals-to-zero'",
+            "module_vgpr_compiler_flag(module_name)"
         ],
         "extra_ldflags": "None",
         "extra_include": [],
@@ -1181,7 +1182,9 @@
             "f'{AITER_CSRC_DIR}/kernels/mhc_kernels.cu'"
         ],
         "flags_extra_cc": [],
-        "flags_extra_hip": [],
+        "flags_extra_hip": [
+            "module_vgpr_compiler_flag(module_name)"
+        ],
         "extra_ldflags": "None",
         "extra_include": [],
         "verbose": "False",
