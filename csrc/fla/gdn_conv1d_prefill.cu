@@ -289,7 +289,8 @@ torch::Tensor gdn_conv1d_prefill(const torch::Tensor& x,
                                 const std::optional<torch::Tensor>& bias,
                                 int64_t max_seqlen,
                                 int64_t ctas_per_cu,
-                                bool mixed)
+                                bool mixed,
+                                const std::optional<torch::Tensor>& original_state)
 {
     TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kBFloat16 && x.dim() == 2 &&
                     x.size(1) == kChannels && x.size(0) > 0 && x.size(0) <= 10240 &&
@@ -306,13 +307,6 @@ torch::Tensor gdn_conv1d_prefill(const torch::Tensor& x,
     const int tokens = x.size(0);
     TORCH_CHECK(check(weight, at::kBFloat16, {kChannels, 4}), "expected BF16 weight [8192,4]");
     TORCH_CHECK(!bias || check(*bias, at::kBFloat16, {kChannels}), "expected BF16 bias [8192]");
-    TORCH_CHECK(state.device() == x.device() && state.scalar_type() == at::kBFloat16 &&
-                    state.dim() == 3 && state.size(0) > 1 && state.size(0) <= INT_MAX &&
-                    state.size(1) == kChannels && state.size(2) >= 3 &&
-                    state.stride(0) >= kChannels * state.size(2) &&
-                    ((state.stride(1) == state.size(2) && state.stride(2) == 1) ||
-                     (state.stride(1) == 1 && state.stride(2) == kChannels)),
-                "expected BF16 state [slots,8192,history>=3] in DS or SD layout");
     const auto batch = slots.numel();
     TORCH_CHECK(batch > 0 && batch <= tokens && slots.dim() == 1 &&
                     slots.device() == x.device() && slots.scalar_type() == at::kInt &&
@@ -322,13 +316,26 @@ torch::Tensor gdn_conv1d_prefill(const torch::Tensor& x,
     TORCH_CHECK(max_seqlen >= 0 && max_seqlen <= tokens, "invalid max_seqlen");
     TORCH_CHECK(ctas_per_cu == 0 || ctas_per_cu == 6 || ctas_per_cu == 20 || ctas_per_cu == 32,
                 "ctas_per_cu must be 0 (auto), 6, 20 or 32");
-    check_state_overlap(state, x, "x");
-    check_state_overlap(state, weight, "weight");
-    if(bias)
-        check_state_overlap(state, *bias, "bias");
-    check_state_overlap(state, offsets, "offsets");
-    check_state_overlap(state, slots, "slots");
-    check_state_overlap(state, history, "history");
+    const auto check_pool = [&](const torch::Tensor& pool) {
+        TORCH_CHECK(pool.device() == x.device() && pool.scalar_type() == at::kBFloat16 &&
+                        pool.dim() == 3 && pool.size(0) > 1 && pool.size(0) <= INT_MAX &&
+                        pool.size(1) == kChannels && pool.size(2) >= 3 &&
+                        pool.stride(0) >= kChannels * pool.size(2) &&
+                        ((pool.stride(1) == pool.size(2) && pool.stride(2) == 1) ||
+                         (pool.stride(1) == 1 && pool.stride(2) == kChannels)),
+                    "expected BF16 state [slots,8192,history>=3] in DS or SD layout");
+        check_state_overlap(pool, x, "x");
+        check_state_overlap(pool, weight, "weight");
+        if(bias)
+            check_state_overlap(pool, *bias, "bias");
+        check_state_overlap(pool, offsets, "offsets");
+        check_state_overlap(pool, slots, "slots");
+        check_state_overlap(pool, history, "history");
+    };
+    check_pool(state);
+    // AOT may run the kernel on a clone and copy it back to the original pool.
+    if(original_state && !state.is_same(*original_state))
+        check_pool(*original_state);
     if(!max_seqlen)
         max_seqlen = tokens;
     // Explicit overrides retain the original eight-token tile.

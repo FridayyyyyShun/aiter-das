@@ -172,8 +172,10 @@ def test_prefill_aot_inference_weight(mixed):
 
 
 @pytest.mark.parametrize("mixed", [False, True])
-def test_prefill_state_overlap(mixed):
+@pytest.mark.parametrize("compiled", [False, True])
+def test_prefill_state_overlap(mixed, compiled):
     fn = aiter.gdn_conv1d_prefill_mixed if mixed else aiter.gdn_conv1d_prefill
+    run = torch.compile(fn, backend="aot_eager", fullgraph=True) if compiled else fn
     # Each slot has one unused row of padding. x may occupy these gaps.
     buf = torch.randn(2, 4, 8192, device="cuda", dtype=torch.bfloat16)
     state = buf[:, :3].transpose(1, 2)
@@ -185,16 +187,21 @@ def test_prefill_state_overlap(mixed):
     args = (offsets, slots, history)
     expected = state.clone()
     ref = fn(x.clone(), weight, expected, *args)
-    out = fn(x, weight, state, *args)
+    original_x = x.clone()
+    out = run(x, weight, state, *args)
     torch.testing.assert_close(out, ref, rtol=0, atol=0)
     assert torch.equal(state, expected)
+    assert torch.equal(x, original_x)
 
     # The first row fits in the gap but the next overlaps the live slot.
     before = buf.clone()
     with pytest.raises(RuntimeError, match="state must not overlap x"):
-        fn(buf.view(-1, 8192)[3:5], weight, state, *args)
+        run(buf.view(-1, 8192)[3:5], weight, state, *args)
+    # Same shape and strides as the legal view, but inside each slot.
+    with pytest.raises(RuntimeError, match="state must not overlap x"):
+        run(buf[:, 2], weight, state, *args)
     with pytest.raises(RuntimeError, match="state must not overlap weight"):
-        fn(x, buf[1].view(8192, 4), state, *args)
+        run(x, buf[1].view(8192, 4), state, *args)
     with pytest.raises(RuntimeError, match="state must not overlap bias"):
-        fn(x, weight, state, *args, bias=buf[1, 0])
+        run(x, weight, state, *args, bias=buf[1, 0])
     assert torch.equal(buf, before)

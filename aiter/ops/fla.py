@@ -673,6 +673,8 @@ def _gdn_conv1d_prefill(
     max_seqlen: int = 0,
     ctas_per_cu: int = 0,
     mixed: bool = False,
+    # Keep the copy-back destination visible if AOT clones the writable input.
+    original_state: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     ...
 
@@ -696,7 +698,8 @@ def gdn_conv1d_prefill_mixed(
     max_seqlen is a CPU hint, never read from device.
     """
     return _gdn_conv1d_prefill(
-        x, weight, state, offsets, slots, history, bias, max_seqlen, ctas_per_cu, True
+        x, weight, state, offsets, slots, history, bias, max_seqlen, ctas_per_cu, True,
+        original_state=state if torch.compiler.is_compiling() else None,
     ).view_as(x)
 
 
@@ -721,7 +724,8 @@ def gdn_conv1d_prefill(
     6, 20 or 32 to override automatic scheduling.
     """
     out = _gdn_conv1d_prefill(
-        x, weight, state, offsets, slots, history, bias, max_seqlen, ctas_per_cu
+        x, weight, state, offsets, slots, history, bias, max_seqlen, ctas_per_cu,
+        original_state=state if torch.compiler.is_compiling() else None,
     )
     tokens = x.shape[0]
     q, k, v = out.split((tokens * 2048, tokens * 2048, tokens * 4096))
