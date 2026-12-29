@@ -208,7 +208,6 @@ def test_ck_gdn_prefill_slot_hip_graph_replay():
     assert torch.equal(pool_eager, pool_graph)
 
 
-
 @pytest.mark.parametrize("export", [False, True])
 def test_ck_gdn_slot_split_tail_replay(export):
     """Compare the long packed launch with separate guarded launches."""
@@ -251,14 +250,6 @@ def test_ck_gdn_slot_split_tail_replay(export):
         assert torch.equal(pool, expected)
 
 
-if __name__ == "__main__":
-    test_ck_gdn_prefill_slot_cold_warm_and_checkpoint()
-    test_ck_gdn_prefill_slot_short_batch_null_slot_and_no_export()
-    test_ck_gdn_prefill_slot_input_validation()
-    test_ck_gdn_prefill_slot_hip_graph_replay()
-    print("ALL PASS: test_ck_gdn_slot_checkpoint")
-
-
 @pytest.mark.parametrize("slot", [0, 1])
 def test_ck_gdn_aligned_single_slot(slot):
     """The single packed request has no tail, including a NULL slot."""
@@ -281,3 +272,45 @@ def test_ck_gdn_aligned_single_slot(slot):
     assert torch.equal(pool[0], expected[0])
     if slot:
         assert torch.equal(pool[1], expected[1])
+
+
+@pytest.mark.parametrize("slot", [0, 1])
+@pytest.mark.parametrize("export", [False, True])
+def test_ck_gdn_slot_padded_replay(slot, export):
+    """A 64-chunk graph must honor the device length on every replay."""
+    dev = torch.device("cuda")
+    data = _make_inputs([4096])
+    pool = torch.randn(3, 32, 128, 128, device=dev) * 0.1
+    initial = pool.clone()
+    slots = torch.tensor([slot], dtype=torch.int32, device=dev)
+    hot = torch.tensor([True], device=dev)
+    cuts = torch.tensor([4032], device=dev) if export else None
+    dest = torch.tensor([2], device=dev) if export else None
+    ws = aiter.ck_gdn_prefill_slot_alloc_workspace(4096, 64, device=dev)
+    args = (*data, pool, slots, hot, cuts, dest, ws)
+    aiter.ck_gdn_prefill_slot(*args)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = aiter.ck_gdn_prefill_slot(*args)
+
+    for length in (4096, 4095, 4033, 4095):
+        data[5][1] = length
+        pool.copy_(initial)
+        ws.zero_()
+        graph.replay()
+        # The shorter references use the original guarded scan. Only the
+        # valid prefix is defined, including for a read-only NULL slot.
+        expected = initial.clone()
+        ref = aiter.ck_gdn_prefill_slot(
+            *(t[:length] for t in data[:5]),
+            *_build_chunk_meta([length], dev),
+            expected, slots, hot, cuts, dest,
+        )
+        assert torch.equal(out[:length], ref)
+        assert torch.equal(pool, expected)
+        if slot == 0:
+            assert torch.equal(pool, initial)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-q"]))

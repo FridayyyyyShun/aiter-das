@@ -243,10 +243,9 @@ void launch_prefill_slot_impl(gdn_example::PrefillArguments& args,
         // Live slots are exclusive. The stream orders the FP32 handoff
         // without host reads of cu_seqlens or a second workspace.
         launch_scan<Export, ScanPart::Full>(state, slots, cp, args.num_sequences, stream);
-        // A single packed sequence exposes its exact length on the host.
-        // A multiple of 64 in a multi-request batch says nothing about tails.
-        if(args.num_sequences != 1 || args.t % kChunkSize != 0)
-            launch_scan<false, ScanPart::Tail>(state, slots, cp, args.num_sequences, stream);
+        // Graph replay may change the valid length within a fixed allocation.
+        // The tail kernel checks each device-side end offset, even for batch 1.
+        launch_scan<false, ScanPart::Tail>(state, slots, cp, args.num_sequences, stream);
     }
     else
     {

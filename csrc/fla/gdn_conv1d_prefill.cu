@@ -18,6 +18,57 @@ constexpr int kThreads  = 256;
 constexpr int kWidth    = 4;
 constexpr int kBlocks   = kChannels / (kThreads * kWidth);
 
+struct Schedule
+{
+    int tile;
+    int ctas_per_cu;
+};
+
+// gfx936. Use the host hint for sizing only. For ragged batches the longest
+// row determines the critical path, whereas balanced batches share the grid.
+Schedule select_schedule(int batch, int tokens, int longest, bool mixed)
+{
+    const bool skewed = batch > 1 && longest * batch * 10 > tokens * 11;
+    if(!mixed)
+    {
+        if(batch <= 8 && tokens >= 512 && longest <= 72)
+            return {2, 12};
+        if(batch == 1 && longest >= 1152 && longest <= 2560)
+            return {8, 32};
+        if(batch == 1 && longest >= 8448 && longest < 8704)
+            return {6, 11};
+        if(!skewed && tokens >= 3968 && longest >= 1920)
+            return {6, tokens >= 9728 ? 20 : 24};
+        if(skewed && batch == 2 && longest >= 4096 && longest <= 6400)
+            return {6, 24};
+        if(skewed && batch >= 3 && batch <= 8 && longest >= 4096)
+            return {6, 48};
+        return {8, 6};
+    }
+
+    if(skewed && batch == 2 && longest >= 3072 && longest <= 4096)
+        return {2, 40};
+    if(skewed)
+        return {6, batch >= 3 ? 48 : 24};
+    // A single tile per CTA is sufficient for short balanced batches.
+    // Wider tiles also reduce the number of history reloads in smaller grids.
+    if(tokens <= 640)
+        return {6, 24};
+    if(batch <= 8 && longest <= 112)
+        return {9, 24};
+    if(batch == 1 && tokens >= 1152 && tokens <= 1536)
+        return {10, 20};
+    if(tokens >= 9728)
+        return {6, 20};
+    if(tokens >= 1920 && tokens <= 2560)
+        return {batch == 1 ? 9 : 8, 32};
+    if(longest > 2560 && longest < 3072)
+        return {4, 12};
+    if(longest >= 1920)
+        return {4, 24};
+    return {8, 20};
+}
+
 struct ConvArgs
 {
     const uint16_t* x;
@@ -86,7 +137,7 @@ struct Filter
     }
 };
 
-template <int kTile, bool Mixed = false>
+template <int kTile, bool Mixed = false, bool SingleTile = false>
 __global__ void __launch_bounds__(kThreads, 1) conv_split_kernel(ConvArgs p)
 {
     const int seq   = blockIdx.y / p.parts;
@@ -150,7 +201,7 @@ __global__ void __launch_bounds__(kThreads, 1) conv_split_kernel(ConvArgs p)
             tile[0][j] = load(t + j);
         while(true)
         {
-            if(t + 2 * kTile <= last)
+            if(!SingleTile && t + 2 * kTile <= last)
             {
 #pragma unroll
                 for(int j = 0; j < kTile; ++j)
@@ -160,7 +211,9 @@ __global__ void __launch_bounds__(kThreads, 1) conv_split_kernel(ConvArgs p)
             for(int j = 0; j < kTile; ++j)
                 filter.step(tile[0][j], out + (t + j) * stride);
             t += kTile;
-            if(t + kTile > last)
+            // One-tile CTAs need no second prefetch. The scalar loop still
+            // covers a longer last chunk if the graph length hint is stale.
+            if(SingleTile || t + kTile > last)
                 break;
             // Keep the compiler from merging both prefetch groups.
             asm volatile("" ::: "memory");
@@ -244,67 +297,11 @@ torch::Tensor gdn_conv1d_prefill(const torch::Tensor& x,
                 "ctas_per_cu must be 0 (auto), 6, 20 or 32");
     if(!max_seqlen)
         max_seqlen = tokens;
-    // Only select measured gfx936 schedules. Explicit overrides retain the
-    // original 8-token tile so they can reproduce the two reference launches.
-    int tile = 8;
-    if(mixed && !ctas_per_cu)
-    {
-        // Size a CTA from the longest row, keeping more independent work
-        // in flight for ragged batches. Short rows benefit from smaller tiles.
-        const bool skewed = batch > 1 && max_seqlen * batch * 10 > tokens * 11;
-        if(max_seqlen <= 96)
-        {
-            tile = 2;
-            ctas_per_cu = 12;
-        }
-        else if(skewed && batch == 2 && max_seqlen >= 3072 && max_seqlen <= 4096)
-        {
-            tile = 2;
-            ctas_per_cu = 40;
-        }
-        else if(skewed || max_seqlen <= 512 || max_seqlen >= 9216)
-        {
-            tile = 6;
-            ctas_per_cu = skewed && batch >= 3 ? 48 : 24;
-            if(batch == 1 && max_seqlen >= 9216)
-                ctas_per_cu = 20;
-        }
-        else if(max_seqlen >= 2048)
-        {
-            tile = 4;
-            ctas_per_cu = max_seqlen < 3072 ? 12 : 24;
-        }
-        else
-            ctas_per_cu = 20;
-    }
-    if(!ctas_per_cu)
-    {
-        struct Schedule
-        {
-            int batch, tokens, longest, tile, ctas;
-        };
-        constexpr Schedule schedules[] = {
-            {8, 520, 65, 2, 4},
-            {1, 1280, 1280, 2, 5},
-            {1, 8576, 8576, 6, 11},
-            {1, 10240, 10240, 6, 20},
-            {2, 8192, 4096, 6, 24},
-            {2, 10240, 6145, 6, 24},
-            {3, 10240, 8800, 6, 48},
-        };
-        ctas_per_cu = 6;
-        for(const auto& s : schedules)
-        {
-            if(batch == s.batch && tokens == s.tokens && max_seqlen == s.longest)
-            {
-                tile = s.tile;
-                ctas_per_cu = s.ctas;
-                break;
-            }
-        }
-    }
+    // Explicit overrides retain the original eight-token tile.
+    const auto [tile, ctas] = ctas_per_cu ? Schedule{8, static_cast<int>(ctas_per_cu)}
+                                          : select_schedule(batch, tokens, max_seqlen, mixed);
     auto ceil_div = [](int a, int b) { return (a + b - 1) / b; };
-    const int target = ceil_div(props->multiProcessorCount * ctas_per_cu, batch * kBlocks);
+    const int target = ceil_div(props->multiProcessorCount * ctas, batch * kBlocks);
     // Later CTAs need three preceding input rows, even for a two-token tile.
     const int chunk  = std::max(4, ceil_div(max_seqlen, target * tile) * tile);
     const int parts  = ceil_div(max_seqlen, chunk);
@@ -322,6 +319,12 @@ torch::Tensor gdn_conv1d_prefill(const torch::Tensor& x,
         conv_split_kernel<2, true><<<grid, kThreads, 0, stream>>>(args);
     else if(mixed && tile == 4)
         conv_split_kernel<4, true><<<grid, kThreads, 0, stream>>>(args);
+    else if(mixed && tile == 9)
+        conv_split_kernel<9, true, true><<<grid, kThreads, 0, stream>>>(args);
+    else if(mixed && tile == 10)
+        conv_split_kernel<10, true, true><<<grid, kThreads, 0, stream>>>(args);
+    else if(mixed && tile == 6 && chunk == tile)
+        conv_split_kernel<6, true, true><<<grid, kThreads, 0, stream>>>(args);
     else if(mixed && tile == 6)
         conv_split_kernel<6, true><<<grid, kThreads, 0, stream>>>(args);
     else if(mixed)

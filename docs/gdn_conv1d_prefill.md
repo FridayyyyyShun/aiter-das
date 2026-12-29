@@ -30,7 +30,11 @@ mixed = aiter.gdn_conv1d_prefill_mixed(
 )
 ```
 
-混合输出根据最长请求、批量和长度偏斜选择 2、4、6 或 8 行 tile。预填充调度针对 gfx936 上的 512–10240 个 token 和 1–8 个请求。分离输出采用独立调度。两种接口均在当前 HIP stream 上更新缓存，调用方必须避免并发复用活动槽。
+分离和混合输出分别按总 token 数、最长请求、批量和长度偏斜选择调度。预填充调度针对 gfx936 上的 512–10240 个 token 和 1–8 个请求。均衡请求共享网格，变长请求按最长行分块。例如混合输出单请求 2048 和四请求各 2048 的工作量不同，分别使用 9 行和 4 行 tile。显式指定 CTA 数量会绕过自动调度。
+
+两个接口通过 FakeTensor 推断一维连续存储的大小，在 Python 端构造输出视图，支持 `torch.compile` 整图跟踪。两者均在当前 HIP stream 上更新缓存，调用方必须避免并发复用活动槽。
+
+基准脚本默认用分离输出的固定 6 CTA 和混合输出的固定 20 CTA 作对照。可传入 `--conv-baseline /path/to/module_gdn_conv1d_prefill.so` 与同接口的旧版本自动调度对拍，或传入 `--baseline /path/to/module_gdn_ck.so` 比较 Slot。脚本在同一张卡上先检查输出及状态，再交替回放 HIP Graph。加速比为各组基线耗时除以候选耗时的中位数。
 
 ```bash
 python3 -m pytest -q op_tests/test_gdn_conv1d_prefill.py

@@ -651,7 +651,16 @@ def chunk_gated_delta_rule_fwd_sglang(
     )
 
 
-@compile_ops("module_gdn_conv1d_prefill", fc_name="gdn_conv1d_prefill")
+def _gdn_conv1d_prefill_fake(x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+    # Both layouts share one flat, contiguous allocation, even for strided x.
+    return x.new_empty((x.numel(),))
+
+
+@compile_ops(
+    "module_gdn_conv1d_prefill",
+    fc_name="gdn_conv1d_prefill",
+    gen_fake=_gdn_conv1d_prefill_fake,
+)
 def _gdn_conv1d_prefill(
     x: torch.Tensor,
     weight: torch.Tensor,
