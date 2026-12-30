@@ -433,7 +433,10 @@
             "f'{AITER_CSRC_DIR}/fla/gdn_conv1d_prefill.cu'"
         ],
         "flags_extra_cc": [],
-        "flags_extra_hip": ["'-fno-fast-math'", "'-ffp-contract=off'"],
+        "flags_extra_hip": [
+            "'-fno-fast-math'",
+            "'-ffp-contract=off'"
+        ],
         "extra_ldflags": "None",
         "extra_include": [],
         "verbose": "False",
@@ -1369,5 +1372,51 @@
         ],
         "verbose": "False",
         "blob_gen_cmd": "''"
+    },
+    "module_dsv41_attn_fused": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/kernels/dsv41_attn_fused.cu'"
+        ],
+        "flags_extra_cc": [
+            "-Wno-unused-variable",
+            "-Wno-unused-parameter"
+        ],
+        "flags_extra_hip": [
+            "'-D__HIP_PLATFORM_AMD__=1'",
+            "'-DUSE_ROCM=1'",
+            "'-Wno-return-type'",
+            "'-Wno-unused-variable'",
+            "'-Wno-unused-parameter'"
+        ],
+        "extra_ldflags": "None",
+        "extra_include": [
+            "f'{AITER_CSRC_DIR}/include'"
+        ],
+        "verbose": "False",
+        "blob_gen_cmd": "''",
+        "hipify": false
+    },
+    "module_dsv41_draft_opt": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/kernels/dsv41_draft_opt.cu'"
+        ],
+        "flags_extra_cc": [
+            "-Wno-unused-variable",
+            "-Wno-unused-parameter"
+        ],
+        "flags_extra_hip": [
+            "'-D__HIP_PLATFORM_AMD__=1'",
+            "'-DUSE_ROCM=1'",
+            "'-Wno-return-type'",
+            "'-Wno-unused-variable'",
+            "'-Wno-unused-parameter'"
+        ],
+        "extra_ldflags": "None",
+        "extra_include": [
+            "f'{AITER_CSRC_DIR}/include'"
+        ],
+        "verbose": "False",
+        "blob_gen_cmd": "''",
+        "hipify": false
     }
 }
