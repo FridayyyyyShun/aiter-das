@@ -578,7 +578,7 @@ bool hc_boundary_partial_wave4_out(
       bool(x) != bool(out) || bool(pre) != bool(y))
     return false;
   if (res.is_nested() || res.dim() != 3 || res.size(0) <= 0 ||
-      res.size(0) > MaxRows || res.size(0) % VerifyWidth != 0)
+      res.size(0) > MaxRows || (res.size(0) % VerifyWidth != 0 && res.size(0) % 5 != 0))
     return false;
   const int M = static_cast<int>(res.size(0));
   auto valid = [&](const Tensor &v, ScalarType ty, IntArrayRef shape,

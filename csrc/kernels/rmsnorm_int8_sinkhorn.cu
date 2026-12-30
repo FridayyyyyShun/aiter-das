@@ -284,7 +284,7 @@ bool rmsnorm_int8_sinkhorn_out(const Tensor& x, const Tensor& weight, const Tens
   };
   if (!x.is_cuda() || !positive(eps) || !positive(rms_eps) || !positive(hc_eps)) return false;
   if (x.dim() != 2 || x.is_nested() || x.size(0) <= 0 || x.size(0) > MaxRows ||
-      x.size(0) % VerifyWidth != 0)
+      (x.size(0) % VerifyWidth != 0 && x.size(0) % 5 != 0))
     return false;
   const int M = static_cast<int>(x.size(0));
   auto valid = [&](const Tensor& v, ScalarType dtype, IntArrayRef shape) {
