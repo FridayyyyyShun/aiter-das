@@ -1697,7 +1697,7 @@ namespace aiter {
             //! ---- 取 mixes[..., 2*hc_mult:] 的 hc_mult^2 项, scale + base ----
             //! comb_mix 总元素 = num_rows * hc_mult^2 = 32 个, 在 64 lane 中只占一半
             static_assert(num_rows * hc_mult2 <= warp_size, "num_rows * num_rows * hc_mult * hc_mult < warp_size");
-            float comb_mix_v;
+            float comb_mix_v = 0.0f;
             if (land_id < num_rows * hc_mult2) {
                 comb_mix_v = s_hc_mult3[land_id / hc_mult2 * hc_mult3 + land_id % hc_mult2 + 2 * hc_mult];
                 comb_mix_v =comb_mix_v * hc_scale[2] + hc_base[land_id % hc_mult2 + 2 * hc_mult];
