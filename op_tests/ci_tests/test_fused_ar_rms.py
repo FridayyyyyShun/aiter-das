@@ -599,6 +599,13 @@ if __name__ == "__main__":
         print(args.graphon)
         l_graph = [args.graphon]
     run_tests = args.test if args.test else l_test_types
+    if "quant" in run_tests and torch.cuda.is_available():
+        arch = getattr(torch.cuda.get_device_properties(0), "gcnArchName", "").split(":")[0]
+        if arch == "gfx936":
+            logger.warning("Skipping group-level per-token FP8 on gfx936; use the INT8 arch suite for rejection coverage")
+            run_tests = [test for test in run_tests if test != "quant"]
+            if not run_tests:
+                raise SystemExit(0)
     df = []
     for dtype, shape, tp, pp, graph_on in itertools.product(
         l_dtype, l_shape, l_tp, l_pp, l_graph
