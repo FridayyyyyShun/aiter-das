@@ -80,3 +80,12 @@ __all__ = [
     "clear_mhc_packed_weight_cache",
     "refresh_mhc_packed_weight",
 ]
+
+
+def hc_boundary_partial_wave4_shared_add_out(
+    x, x_shared, shared_alpha, residual, post, comb, pre, weight, residual_out, y, part_mix, part_sq
+) -> bool:
+    mod = _MOD if _MOD is not None else _get_mod()
+    return mod.hc_boundary_partial_wave4_shared_add_out(
+        x, x_shared, float(shared_alpha), residual, post, comb, pre, weight, residual_out, y, part_mix, part_sq
+    )

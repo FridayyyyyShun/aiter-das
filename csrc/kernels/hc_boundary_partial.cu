@@ -291,11 +291,12 @@ __device__ __forceinline__ F4 ldf(const void *p, int idx, int bytes) {
 // Two wave64s project 16 rows directly. With four waves, two row groups
 // share the same 24 KiB of weights via LDS. In both cases a lane updates
 // eight BF16 values. Bound the kernel by its real block size.
-template <int Rows>
+template <int Rows, bool HasSharedAdd = false>
 __global__ __launch_bounds__(Rows * 8) void hc_boundary_packed_verify(
     const I4 *__restrict__ x, const I4 *__restrict__ r, const F4 *__restrict__ post,
     const F4 *__restrict__ comb, const F4 *__restrict__ pre, const float *__restrict__ w,
-    I4 *__restrict__ ro, I4 *__restrict__ y, F4 *__restrict__ mix, float *__restrict__ sq, int M) {
+    I4 *__restrict__ ro, I4 *__restrict__ y, F4 *__restrict__ mix, float *__restrict__ sq, int M,
+    const I4 *__restrict__ x_shared = nullptr, float shared_alpha = 1.0f) {
 #if defined(__gfx938__)
 #pragma clang fp contract(fast)
 
@@ -327,6 +328,11 @@ __global__ __launch_bounds__(Rows * 8) void hc_boundary_packed_verify(
           F4, ld4(buf(w, 24 * 20480 * 4), (t * 1536 + j * 256 + tid) * 16, 0, slc));
   }
   I4 xx = ld4(buf(x, M * 10240), (row * 640 + h) * 16, 0, slc), rr[4];
+  if constexpr (HasSharedAdd) {
+    I4 xs = ld4(buf(x_shared, M * 10240), (row * 640 + h) * 16, 0, slc);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) xx[i] = pack(expand(xx[i]) * shared_alpha + expand(xs[i]));
+  }
   F4 post4 = ldf(post, row, M * 16), pre4 = ldf(pre, row, M * 16), c[4];
 #pragma unroll
   for (int z = 0; z < 4; ++z) {
@@ -666,6 +672,68 @@ bool hc_boundary_partial_wave4_out(
   } else {
     launch<false, false>(p, M, stream);
   }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return true;
+}
+
+bool hc_boundary_partial_wave4_shared_add_out(
+    const Tensor &x, const Tensor &x_shared, double shared_alpha, const Tensor &res,
+    const Tensor &post, const Tensor &comb, const Tensor &pre, const Tensor &w,
+    const Tensor &out, const Tensor &y, const Tensor &mix, const Tensor &sq) {
+  if (!res.is_cuda() || res.is_nested() || res.dim() != 3 || res.size(0) <= 0 ||
+      res.size(0) > MaxRows || (res.size(0) % VerifyWidth != 0 && res.size(0) % 5 != 0))
+    return false;
+  const int M = static_cast<int>(res.size(0));
+  auto valid = [&](const Tensor &v, ScalarType ty, IntArrayRef shape) {
+    if (v.device() != res.device() || v.scalar_type() != ty ||
+        v.layout() != kStrided || v.is_nested() || v.is_neg() || v.is_conj() ||
+        !v.sizes().equals(shape) || !v.is_contiguous())
+      return false;
+    unsigned alignment = ty == kBFloat16 ? alignof(B8) : alignof(F4);
+    return reinterpret_cast<uintptr_t>(v.data_ptr()) % alignment == 0;
+  };
+  auto coefficient = [&](const Tensor &v) {
+    return valid(v, kFloat, {M, 4}) || valid(v, kFloat, {M, 4, 1});
+  };
+  if (!valid(res, kBFloat16, {M, 4, H}) || !valid(w, kFloat, {N, 4 * H}) ||
+      !valid(mix, kFloat, {S, M, N}) || !valid(sq, kFloat, {S, M}) ||
+      !valid(x, kBFloat16, {M, H}) || !valid(x_shared, kBFloat16, {M, H}) ||
+      !coefficient(post) || !valid(comb, kFloat, {M, 4, 4}) ||
+      !valid(out, kBFloat16, {M, 4, H}) || !coefficient(pre) || !valid(y, kBFloat16, {M, H}))
+    return false;
+
+  std::string_view arch(at::cuda::getDeviceProperties(res.get_device())->gcnArchName);
+  if (arch.substr(0, arch.find(':')) != "gfx938")
+    return false;
+  const at::hip::OptionalHIPGuardMasqueradingAsCUDA guard(res.device());
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  const auto wp = packed_verify::packed_weight(w, stream);
+  if (!wp.defined()) return false;
+
+  using packed_verify::I4;
+  const float alpha_f = static_cast<float>(shared_alpha);
+  auto launch_packed = [&](auto tile) {
+    constexpr int Rows = decltype(tile)::value;
+    packed_verify::hc_boundary_packed_verify<Rows, true>
+        <<<dim3((M + Rows - 1) / Rows, S), Rows * 8, 0, stream>>>(
+            reinterpret_cast<const I4 *>(x.data_ptr()),
+            reinterpret_cast<const I4 *>(res.data_ptr()),
+            static_cast<const F4 *>(post.data_ptr()),
+            static_cast<const F4 *>(comb.data_ptr()),
+            static_cast<const F4 *>(pre.data_ptr()),
+            wp.data_ptr<float>(),
+            reinterpret_cast<I4 *>(out.data_ptr()),
+            reinterpret_cast<I4 *>(y.data_ptr()),
+            static_cast<F4 *>(mix.data_ptr()),
+            sq.data_ptr<float>(),
+            M,
+            reinterpret_cast<const I4 *>(x_shared.data_ptr()),
+            alpha_f);
+  };
+  if (M <= 96)
+    launch_packed(std::integral_constant<int, 16>{});
+  else
+    launch_packed(std::integral_constant<int, 32>{});
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return true;
 }
